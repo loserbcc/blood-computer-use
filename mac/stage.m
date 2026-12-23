@@ -179,6 +179,14 @@ static void stack_panel(CGPoint point, uint32_t window) {
     [panel orderWindow:NSWindowAbove relativeTo:window];
 }
 
+/// Whether the pointer is in front of a window.
+static BOOL is_over(uint32_t window) {
+    if (!panel.isVisible) return NO;
+    NSArray *all = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenBelowWindow, (CGWindowID)panel.windowNumber));
+    for (NSDictionary *one in all) if ([one[(id)kCGWindowNumber] unsignedIntValue] == window) return YES;
+    return NO;
+}
+
 /// Takes the pointer to a place, counted from the top of the screen, and returns once it is there. Nobody has to wait for
 /// long: the way across a whole screen takes a quarter of a second.
 void bc_ghost(CGPoint point, uint32_t window) {
@@ -195,11 +203,14 @@ void bc_ghost(CGPoint point, uint32_t window) {
         for (NSScreen *screen in NSScreen.screens) {
             if (!NSPointInRect(NSMakePoint(point.x, top - point.y), screen.frame)) continue;
             [panel setFrame:screen.frame display:NO];
-            stack_panel(point, window);
+            // It goes down to a lower window only once it is there. One that sets off behind the window it was on is not
+            // drawn, and stays that way until something else moves.
+            if (!is_over(window)) stack_panel(point, window);
             return [pointer goTo:CGPointMake(point.x - NSMinX(screen.frame), point.y - (top - NSMaxY(screen.frame))) in:duration];
         }
     });
     usleep((useconds_t)(duration * 1e6));
+    on_main(^{ stack_panel(point, window); });
 }
 
 /// Keeps the pointer with a drag, one short way after another.
