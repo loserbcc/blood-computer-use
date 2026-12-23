@@ -26,6 +26,7 @@ static uint32_t (*sky_connection)(void);
 static int32_t (*sky_window_owner)(uint32_t, uint32_t, uint32_t *);
 static int32_t (*sky_process)(uint32_t, void *);
 static CFArrayRef (*sky_desktops)(uint32_t, int32_t, CFArrayRef);
+static int32_t (*sky_front)(const void *, uint32_t, uint32_t);
 
 void *bc_symbol(const char *name) {
     static void *library;
@@ -45,6 +46,7 @@ static void find_symbols(void) {
         sky_window_owner = bc_symbol("SLSGetWindowOwner");
         sky_process = bc_symbol("SLSGetConnectionPSN");
         sky_desktops = bc_symbol("SLSCopySpacesForWindows");
+        sky_front = bc_symbol("_SLPSSetFrontProcessWithOptions");
     });
 }
 
@@ -113,6 +115,53 @@ static CGEventSourceRef own_source(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ source = CGEventSourceCreate(kCGEventSourceStatePrivate); });
     return source;
+}
+
+// MARK: The person's front
+
+/// The app that is being used behind the others, and since when it has been, in seconds since the Mac started.
+static _Atomic pid_t used;
+static _Atomic double used_at, answered_at;
+static const double USED_FOR = 4, CLICKED_FOR = 0.5, LET_GO_FOR = 0.2;
+
+void bc_was_answered(void) { answered_at = NSProcessInfo.processInfo.systemUptime; }
+
+/// Whether the person brought an app to the front just now: with a click that did not answer a question, or with Command
+/// and Tab.
+static BOOL did_person_switch(void) {
+    if (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskCommand) return YES;
+    // An app is only switched to once Command is let go.
+    if (CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventFlagsChanged) < LET_GO_FOR) return YES;
+    double since = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventLeftMouseDown);
+    return since < CLICKED_FOR && NSProcessInfo.processInfo.systemUptime - since > answered_at;
+}
+
+static void bring_back(NSRunningApplication *app) {
+    find_symbols();
+    id window = bc_element(bc_app(app.processIdentifier), (__bridge NSString *)kAXFocusedWindowAttribute);
+    uint32_t number = window ? bc_window_number(window) : 0, owner = 0;
+    uint8_t serial[8] = {0};
+    const uint32_t as_the_person = 0x200;
+    if (number && sky_front && sky_connection && sky_window_owner && sky_process && !sky_window_owner(sky_connection(), number, &owner) && !sky_process(owner, serial) && !sky_front(serial, number, as_the_person)) return;
+    if (app.bundleURL) [NSWorkspace.sharedWorkspace openApplicationAtURL:app.bundleURL configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+}
+
+/// An app may bring itself to the front, as many do to show an alert, and would then get what the person types. While an
+/// app is used behind the others, the front goes straight back to where the person is. With 0 any app may come.
+void bc_keep_front(pid_t app) {
+    static NSRunningApplication *front;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *change) {
+            NSRunningApplication *now = change.userInfo[NSWorkspaceApplicationKey];
+            BOOL is_used = now.processIdentifier == used && NSProcessInfo.processInfo.systemUptime - used_at < USED_FOR;
+            if (is_used && front && !front.isTerminated && front.processIdentifier != now.processIdentifier && !did_person_switch()) bring_back(front);
+            else front = now;
+        }];
+    });
+    used = app;
+    used_at = NSProcessInfo.processInfo.systemUptime;
 }
 
 static CGEventFlags flags_of(NSArray<NSString *> *mods) {

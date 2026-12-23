@@ -120,7 +120,7 @@ priv fn sought(window: Window, given: std.json.Value) -> Target needs { Mac } fa
 }
 
 /// Does one step, and says what came of it in a few words.
-priv fn act(s: Session, window: Window, given: std.json.Value) -> str needs { Mac, Person } fails { Refusal } {
+priv fn act(mut s: Session, window: Window, given: std.json.Value) -> str needs { Mac, Person } fails { Refusal } {
     heed_stop()?
     let what = std.text.lower(text_in(given, ["do", "action"]) ?? "").replace("-", "_").replace(" ", "_")
     let front = is_set(given, "front")
@@ -131,7 +131,7 @@ priv fn act(s: Session, window: Window, given: std.json.Value) -> str needs { Ma
     match what {
         "click" | "tap" => click(s, window, given, count_in(given, "count", 1, 3, 1).to_u32(), front)?,
         "double_click" | "doubleclick" => click(s, window, given, 2, front)?,
-        "right_click" | "rightclick" => right_click(s, window, given, front)?,
+        "right_click" | "rightclick" => right_click(mut s, window, given, front)?,
         "hover" => hover(s, window, given, front)?,
         "type" | "fill" | "write" => write(s, window, given, front)?,
         "choose" | "select" => choose(s, window, given)?,
@@ -183,6 +183,7 @@ priv fn click(s: Session, window: Window, given: std.json.Value, count: u32, fro
     }
     if control.disabled { fail refused("$name is dimmed, so it cannot be pressed now.") }
     allow(s, is_final(control), "Click $name in ${window.app}")?
+    let control = if s.mode == .Ask && is_final(control) && control.role == "MenuItem" { s.in_open_menu(window, control)? } else { control.clone() }
     let deed: Option<Deed> = if !mods.is_empty() || front { .None }
         else if count == 1 && control.can.contains(.Press) { .Some(.Press) }
         else if count == 1 && control.can.contains(.Select) && !control.can.contains(.Type) { .Some(.Select) }
@@ -215,9 +216,14 @@ priv fn unfolded(control: Control) -> Vec<Control> needs { Mac } fails { Refusal
     [item.clone() for item in menu if item.role != "Menu" && item.name is .Some(_)]
 }
 
-priv fn right_click(s: Session, window: Window, given: std.json.Value, front: bool) -> str needs { Mac, Person } fails { Refusal } {
+priv fn right_click(mut s: Session, window: Window, given: std.json.Value, front: bool) -> str needs { Mac, Person } fails { Refusal } {
     let target = target(window, given)?
     allow(s, false, "")?
+    s.menu = .Some((window.id, target.clone()))
+    open_menu(window, target, front)?
+}
+
+priv fn open_menu(window: Window, target: Target, front: bool) -> str needs { Mac } fails { Refusal } {
     let name = name_of(target)
     if target is .Thing { control, .. } && !front && perform(control, .Menu)? {
         let menu = unfolded(control)?
@@ -226,6 +232,21 @@ priv fn right_click(s: Session, window: Window, given: std.json.Value, front: bo
     point(window, place_of(target)?, (.RightDown, .RightUp), 1, [], front)?
     settle(window)?
     "clicked $name with the other button"
+}
+
+/// Answering a question closes the menu it was about, as a click anywhere else does, and what is pressed in a closed menu
+/// does nothing or acts on something else. So the menu is opened again, and this gives the same item there.
+priv fn Session.in_open_menu(s: Session, window: Window, item: Control) -> Control needs { Mac } fails { Refusal } {
+    settle(window)?
+    let view = read(window, true)?
+    if at_ref(view.controls, item.id) is .Some(n) { return view.controls[n].clone() }
+    let closed = "The menu closed before ${called(item)} was clicked. Nothing was done."
+    let .Some((id, target)) = s.menu else { fail refused(closed) }
+    if id != window.id { fail refused(closed) }
+    open_menu(window, target, false)?
+    let same = [control.clone() for control in read(window, true)?.controls if control.role == item.role && control.name == item.name]
+    if same.len() != 1 || same[0].disabled { fail refused(closed) }
+    same[0].clone()
 }
 
 priv fn write(s: Session, window: Window, given: std.json.Value, front: bool) -> str needs { Mac, Person } fails { Refusal } {
@@ -319,6 +340,8 @@ priv fn choose_in_menu(s: Session, window: Window, control: Control, wanted: str
     let item = menu[found[0]]
     if item.disabled { fail refused("“$wanted” is dimmed.") }
     allow(s, is_final(item), "Choose ${called(item)} in ${window.app}")?
+    // Answering a question closes the menu.
+    if s.mode == .Ask && is_final(item) && unfolded(control)?.is_empty() && !perform(control, .Press)? { fail refused("${called(control)} did not open again.") }
     if !perform(item, .Press)? { fail refused("“$wanted” could not be chosen.") }
 }
 

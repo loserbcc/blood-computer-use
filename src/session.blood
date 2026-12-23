@@ -13,6 +13,8 @@ pub struct Session {
     priv by: str
     priv mode: Mode
     priv window: Option<u32>
+    /// Whose menu was opened last, and in which window.
+    priv menu: Option<(u32, Target)>
     /// What each window looked like when it was last shown.
     priv seen: Map<u32, Vec<Line>>
 }
@@ -38,7 +40,7 @@ pub fn Reply.json(r: Reply) -> str {
 priv fn reply(move text: str) -> Reply { Reply { text } }
 
 /// Starts a piece of work. `by` is the name the person sees in the menu bar and in questions, such as `My Agent`.
-pub fn Session.new(by: str, mode: Mode) -> Session { Session { by: by.clone(), mode, window: .None, seen: Map.new() } }
+pub fn Session.new(by: str, mode: Mode) -> Session { Session { by: by.clone(), mode, window: .None, menu: .None, seen: Map.new() } }
 
 pub fn Session.mode(s: Session) -> Mode { s.mode }
 
@@ -198,7 +200,7 @@ priv fn Session.act(mut s: Session, given: std.json.Value) -> Reply needs { Mac,
     let steps = steps_in(given)?
     let said = ""
     for n in 0..steps.len() {
-        let done = try act(s, window, steps[n])
+        let done = try act(mut s, window, steps[n])
         match done {
             .Ok(what) => said.push("${n + 1}. $what\n"),
             .Err(Refusal { message }) => {

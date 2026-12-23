@@ -381,6 +381,7 @@ NSDictionary *bc_view(uint32_t number, NSNumber *within, BOOL is_whole) {
     id window = bc_window(number);
     pid_t owner = bc_served(number).owner;
     bc_watch(owner);
+    bc_keep_front(owner);
     id app = bc_app(owner), root = within ? found(within).element : window;
     id keyed = bc_element(app, AX(kAXFocusedUIElementAttribute));
     NSDictionary *walk = walked(root, (Walk){number, bc_frame(window), is_whole, NO}, keyed);
@@ -474,7 +475,9 @@ BOOL bc_perform(NSNumber *ref, NSString *deed) {
     dispatch_once(&once, ^{
         actions = @{@"press": @[AX(kAXPressAction), AX(kAXPickAction)], @"menu": @[AX(kAXShowMenuAction)], @"open": @[@"AXOpen"], @"increment": @[AX(kAXIncrementAction)], @"decrement": @[AX(kAXDecrementAction)], @"reveal": @[@"AXScrollToVisible"]};
     });
-    id element = found(ref).element;
+    BCKnown *one = found(ref);
+    id element = one.element;
+    bc_keep_front(bc_served(one.window).owner);
     if (actions[deed]) return act(element, ref, actions[deed]);
     if ([deed isEqual:@"select"]) return bc_can_set(element, AX(kAXSelectedAttribute)) && bc_set(element, AX(kAXSelectedAttribute), @YES);
     for (NSString *name in @[AX(kAXDisclosingAttribute), AX(kAXExpandedAttribute)]) if (bc_can_set(element, name) && bc_set(element, name, @([deed isEqual:@"expand"]))) return YES;

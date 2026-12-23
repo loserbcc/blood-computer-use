@@ -182,6 +182,10 @@ BOOL bc_is_stopped(void) { return atomic_load(&is_stopped); }
 
 // MARK: Questions
 
+@interface NSWindow (BCPreventsActivation)
+- (void)_setPreventsActivation:(BOOL)prevents;
+@end
+
 /// The icon of the app that the program works for, or a pointer when it is no app.
 static NSImage *face(void) {
     NSImage *icon = [NSRunningApplication runningApplicationWithProcessIdentifier:bc_host()].icon;
@@ -202,6 +206,10 @@ NSString *bc_confirm(NSString *title, NSString *words, NSString *yes) {
         // It comes up while the person may be typing elsewhere, so it takes neither their keys nor Return for a yes.
         [alert addButtonWithTitle:@"Don’t Allow"].keyEquivalent = @"\e";
         [alert addButtonWithTitle:yes].keyEquivalent = @"";
+        // An answer must not bring this program to the front either: that would close the menu that the answer is about.
+        alert.window.styleMask |= NSWindowStyleMaskNonactivatingPanel;
+        // AppKit tells the window server of that style only when a window is made, and an alert makes its own.
+        if ([alert.window respondsToSelector:@selector(_setPreventsActivation:)]) [alert.window _setPreventsActivation:YES];
         alert.window.level = NSModalPanelWindowLevel;
         alert.window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
         NSTimer *timer = [NSTimer timerWithTimeInterval:PATIENCE repeats:NO block:^(NSTimer *own) {
@@ -210,6 +218,7 @@ NSString *bc_confirm(NSString *title, NSString *words, NSString *yes) {
         }];
         [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
         answer = [alert runModal];
+        bc_was_answered();
         [timer invalidate];
         [alert.window orderOut:nil];
         dispatch_semaphore_signal(gate);

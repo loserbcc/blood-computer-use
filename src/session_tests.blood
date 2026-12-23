@@ -1,7 +1,7 @@
 /// The tools against a Mac that is only pretended, which writes down what it is asked.
 namespace computer
 
-priv struct Pretended { asked: Vec<str>, time: f64, is_stopped: bool, is_ticked: bool }
+priv struct Pretended { asked: Vec<str>, time: f64, is_stopped: bool, is_ticked: bool, has_menu: bool }
 
 /// What a test sees and changes of the pretended Mac.
 priv service Record {
@@ -11,7 +11,7 @@ priv service Record {
 
 /// A Mac with one window: a letter with a field, a button that sends, a checkbox and a pop-up.
 priv layer Letter: Mac, Record {
-    let state: std.sync.Shared<std.sync.Mutex<Pretended>> = std.sync.Shared.new_mutex(Pretended { asked: [], time: 0.0, is_stopped: false, is_ticked: false })
+    let state: std.sync.Shared<std.sync.Mutex<Pretended>> = std.sync.Shared.new_mutex(Pretended { asked: [], time: 0.0, is_stopped: false, is_ticked: false, has_menu: false })
     fn ask(request: str) -> str { state.with_mutex { mut mac => answer(mut mac, request) } }
     fn is_stopped() -> bool { state.with_mutex { mut mac => mac.is_stopped } }
     fn asked() -> Vec<str> { state.with_mutex { mut mac => mac.asked.clone() } }
@@ -23,11 +23,13 @@ priv fn answer(mut mac: Pretended, request: str) -> str {
     let what = text_in(ask, ["do"]) ?? ""
     if what != "pause" { mac.asked.push(request.clone()) }
     let ticked = if mac.is_ticked { "1" } else { "0" }
+    // With another ref each time it opens.
+    let menu = if mac.has_menu { ",{\"id\":${100 + mac.asked.len()},\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Delete\",\"can\":[\"press\"]}" } else { "" }
     let value = match what {
         "allowed" => "{\"act\":true,\"see\":true,\"host\":\"Test\"}",
         "windows" => "[{\"id\":7,\"app\":\"Mail\",\"title\":\"Letter\",\"place\":[10,20,400,300],\"state\":\"front\"},{\"id\":8,\"app\":\"Notes\",\"title\":\"Mail to write\",\"place\":[0,0,100,100],\"state\":\"hidden\"}]",
         "apps" => "[{\"name\":\"Mail\",\"path\":\"/Mail.app\",\"running\":true}]",
-        "view" => "{\"app\":\"Mail\",\"title\":\"Letter\",\"place\":[10,20,400,300],\"part\":false,\"controls\":[{\"id\":1,\"depth\":0,\"role\":\"Window\",\"name\":\"Letter\"},{\"id\":2,\"depth\":1,\"role\":\"TextField\",\"name\":\"To\",\"can\":[\"type\"],\"place\":[10,10,100,20]},{\"id\":3,\"depth\":1,\"role\":\"Button\",\"name\":\"Send\",\"can\":[\"press\"],\"place\":[10,40,60,20]},{\"id\":4,\"depth\":1,\"role\":\"CheckBox\",\"name\":\"Copy\",\"value\":\"$ticked\",\"can\":[\"press\"],\"place\":[10,70,60,20]},{\"id\":5,\"depth\":1,\"role\":\"PopUpButton\",\"name\":\"From\",\"can\":[\"press\"],\"place\":[10,100,60,20]},{\"id\":6,\"depth\":1,\"role\":\"Button\",\"name\":\"Attach\",\"disabled\":true,\"place\":[10,130,60,20]}]}",
+        "view" => "{\"app\":\"Mail\",\"title\":\"Letter\",\"place\":[10,20,400,300],\"part\":false,\"controls\":[{\"id\":1,\"depth\":0,\"role\":\"Window\",\"name\":\"Letter\"},{\"id\":2,\"depth\":1,\"role\":\"TextField\",\"name\":\"To\",\"can\":[\"type\"],\"place\":[10,10,100,20]},{\"id\":3,\"depth\":1,\"role\":\"Button\",\"name\":\"Send\",\"can\":[\"press\"],\"place\":[10,40,60,20]},{\"id\":4,\"depth\":1,\"role\":\"CheckBox\",\"name\":\"Copy\",\"value\":\"$ticked\",\"can\":[\"press\"],\"place\":[10,70,60,20]},{\"id\":5,\"depth\":1,\"role\":\"PopUpButton\",\"name\":\"From\",\"can\":[\"press\"],\"place\":[10,100,60,20]},{\"id\":6,\"depth\":1,\"role\":\"Button\",\"name\":\"Attach\",\"disabled\":true,\"place\":[10,130,60,20]}$menu]}",
         "unfolded" => "[{\"id\":20,\"depth\":0,\"role\":\"Menu\"},{\"id\":21,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Home\",\"can\":[\"press\"]},{\"id\":22,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Work\",\"can\":[\"press\"]}]",
         "menus" => "[{\"id\":30,\"depth\":0,\"role\":\"MenuBarItem\",\"name\":\"File\"},{\"id\":31,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Export…\",\"can\":[\"press\"]},{\"id\":32,\"depth\":2,\"role\":\"MenuItem\",\"name\":\"PNG\",\"can\":[\"press\"]},{\"id\":33,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Close\",\"disabled\":true}]",
         "words" => "\"ann@example.com\"",
@@ -35,6 +37,8 @@ priv fn answer(mut mac: Pretended, request: str) -> str {
         "run" => "1",
         "ran" => "{\"status\":0,\"said\":\"done\",\"wrong\":\"\"}",
         "look" => "{\"jpeg\":\"AAAA\",\"width\":400,\"height\":300}",
+        "point" => { mac.has_menu = request.contains("right_down"); "null" }
+        "confirm" => { mac.has_menu = false; "\"yes\"" }
         "pause" => { mac.time += 0.5; "${mac.time}" }
         "perform" => {
             if number_in(ask, "thing") == .Some(4.0) { mac.is_ticked = !mac.is_ticked }
@@ -119,6 +123,17 @@ test "a choice is made in a pop-up, and one that is not there closes it again" {
         assert did("strike") == 0
         assert s.call("act", given(r#"{"do": "choose", "name": "From", "choice": "Moon"}"#)).text.contains("has no “Moon”. It has \"Home\" [ref=e21], \"Work\" [ref=e22].")
         assert did("strike") == 1
+    }
+}
+
+test "a menu that an answer closed is opened again before its item is pressed" {
+    provide { Letter, Person.Alert } {
+        let s = Session.new("Test", .Ask)
+        let reply = s.call("act", given(r#"{"window": "w7", "steps": [{"do": "right_click", "at": [20, 50]}, {"do": "click", "name": "Delete"}]}"#))
+        assert reply.text.contains("2. clicked “Delete”")
+        let asks = Record.asked()
+        let order = [ask.clone() for ask in asks if ask.contains("right_down") || ask.contains("confirm") || ask.contains("\"press\"")]
+        assert order.len() == 4 && order[1].contains("confirm") && order[2].contains("right_down") && order[3].contains("press")
     }
 }
 

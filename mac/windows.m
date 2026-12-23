@@ -111,6 +111,7 @@ NSArray *bc_windows(void) {
 void bc_raise(uint32_t number) {
     id window = bc_window(number);
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:bc_served(number).owner];
+    bc_keep_front(0);
     if (app.isHidden) [app unhide];
     bc_set(window, AX(kAXMinimizedAttribute), @NO);
     bc_set(window, AX(kAXMainAttribute), @YES);
