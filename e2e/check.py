@@ -17,6 +17,7 @@ import time
 
 APP = "Computer Use Fixture"
 LOG = pathlib.Path("/tmp/computer-use-fixture.log")
+LETTER = pathlib.Path("/tmp/computer-use-letter.txt")
 PROGRAM = sys.argv[1]
 
 
@@ -68,6 +69,15 @@ def run_script(code, language="JavaScript"):
 def person():
     """Where the person's pointer is, and which app is in front."""
     return run_script("ObjC.import('AppKit'); const at = $.NSEvent.mouseLocation; [Math.round(at.x), Math.round(at.y), $.NSWorkspace.sharedWorkspace.frontmostApplication.localizedName.js].join()")
+
+
+def person_presses_a(times):
+    """As their own keyboard does, for whatever has it."""
+    run_script("""ObjC.import('CoreGraphics');
+        for (let n = 0; n < %d; n++) for (const isDown of [true, false]) {
+            $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateKeyboardEvent($(), 0, isDown));
+            delay(0.02);
+        }""" % times)
 
 
 def quit_app():
@@ -153,6 +163,15 @@ def check_menus(tools, start):
     contains(tools.act({"do": "menu", "path": "File > Export > GIF"}), "There is no “GIF” there")
     contains(tools.act({"do": "right_click", "role": "button", "name": "Count"}, {"do": "click", "role": "menuitem", "name": "Reset"}), "opened the menu of “Count”")
     got(start, ["menu Reset"])
+
+
+def check_letter(tools, start):
+    """The person goes on writing while the used app has a menu open, which would take the keyboard."""
+    contains(tools.act({"do": "right_click", "role": "button", "name": "Count"}), "opened the menu of “Count”")
+    person_presses_a(times=10)
+    contains(tools.act({"do": "click", "role": "menuitem", "name": "Reset"}), "clicked “Reset”")
+    got(start, ["menu Reset"])
+    contains(tools("view", window="TextEdit", read=True)["text"], "a" * 10)
 
 
 def check_canvas(tools, start):
@@ -293,6 +312,11 @@ def main():
     names = sys.argv[2:]
     checks = [(name[6:], check) for name, check in globals().items() if name.startswith("check_") and (not names or name[6:] in names)]
     failed = 0
+    # What the person is writing. Without an app in front macOS would give the front to any that opens.
+    LETTER.write_text("")
+    subprocess.run(["open", "-a", "TextEdit", LETTER], check=True)
+    while not person().endswith("TextEdit"):
+        time.sleep(0.2)
     for name, check in checks:
         quit_app()
         LOG.unlink(missing_ok=True)

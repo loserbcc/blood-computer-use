@@ -184,6 +184,7 @@ NSDictionary *bc_open(NSString *path, NSArray<NSString *> *files) {
     configuration.activates = NO;
     configuration.addsToRecentItems = NO;
     NSURL *app = [NSURL fileURLWithPath:path];
+    bc_keep_front_from(path);
     dispatch_semaphore_t gate = dispatch_semaphore_create(0);
     __block NSRunningApplication *opened = nil;
     __block NSError *problem = nil;

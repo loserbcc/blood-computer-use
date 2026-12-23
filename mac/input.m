@@ -27,6 +27,7 @@ static int32_t (*sky_window_owner)(uint32_t, uint32_t, uint32_t *);
 static int32_t (*sky_process)(uint32_t, void *);
 static CFArrayRef (*sky_desktops)(uint32_t, int32_t, CFArrayRef);
 static int32_t (*sky_front)(const void *, uint32_t, uint32_t);
+static int32_t (*sky_keyboard)(void *, uint32_t *);
 
 void *bc_symbol(const char *name) {
     static void *library;
@@ -47,6 +48,7 @@ static void find_symbols(void) {
         sky_process = bc_symbol("SLSGetConnectionPSN");
         sky_desktops = bc_symbol("SLSCopySpacesForWindows");
         sky_front = bc_symbol("_SLPSSetFrontProcessWithOptions");
+        sky_keyboard = bc_symbol("SLPSGetKeyFocusProcess");
     });
 }
 
@@ -121,6 +123,7 @@ static CGEventSourceRef own_source(void) {
 
 /// The app that is being used behind the others, and since when it has been, in seconds since the Mac started.
 static _Atomic pid_t used;
+static NSString *opening;
 static _Atomic double used_at, answered_at;
 static const double USED_FOR = 4, CLICKED_FOR = 0.5, LET_GO_FOR = 0.2;
 
@@ -136,33 +139,92 @@ static BOOL did_person_switch(void) {
     return since < CLICKED_FOR && NSProcessInfo.processInfo.systemUptime - since > answered_at;
 }
 
+static ProcessSerialNumber serial_of(pid_t app) {
+    ProcessSerialNumber serial = {0};
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    GetProcessForPID(app, &serial);
+#pragma clang diagnostic pop
+    return serial;
+}
+
 static void bring_back(NSRunningApplication *app) {
-    find_symbols();
     id window = bc_element(bc_app(app.processIdentifier), (__bridge NSString *)kAXFocusedWindowAttribute);
-    uint32_t number = window ? bc_window_number(window) : 0, owner = 0;
-    uint8_t serial[8] = {0};
+    ProcessSerialNumber serial = serial_of(app.processIdentifier);
     const uint32_t as_the_person = 0x200;
-    if (number && sky_front && sky_connection && sky_window_owner && sky_process && !sky_window_owner(sky_connection(), number, &owner) && !sky_process(owner, serial) && !sky_front(serial, number, as_the_person)) return;
-    if (app.bundleURL) [NSWorkspace.sharedWorkspace openApplicationAtURL:app.bundleURL configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+    if (!sky_front || sky_front(&serial, window ? bc_window_number(window) : 0, as_the_person)) [app activateWithOptions:0];
+}
+
+/// Whether an app has the keyboard, which macOS also gives to one behind the others: for as long as it has a menu open, or
+/// shows a question.
+static BOOL has_keyboard(pid_t app) {
+    ProcessSerialNumber holder = {0}, own = serial_of(app);
+    uint32_t connection = 0;
+    BOOL is_known = sky_keyboard && !sky_keyboard(&holder, &connection) && own.lowLongOfPSN;
+    return is_known && holder.lowLongOfPSN == own.lowLongOfPSN && holder.highLongOfPSN == own.highLongOfPSN;
+}
+
+/// Whether what the person types would go to the used app, or to a question of ours, and not to where they are.
+static BOOL is_keyboard_taken(void) { return has_keyboard(used) || has_keyboard(getpid()); }
+
+static CFMachPortRef keys;
+
+/// Hands what the person types to the app they are in while the keyboard is taken. Nothing is kept.
+static CGEventRef pass_key(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *none) {
+    if (type == kCGEventTapDisabledByTimeout) CGEventTapEnable(keys, true);
+    if (type != kCGEventKeyDown && type != kCGEventKeyUp) return event;
+    pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    BOOL is_switching = CGEventGetFlags(event) & kCGEventFlagMaskCommand && CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) == kVK_Tab;
+    if (!front || front == used || is_switching || !is_keyboard_taken()) return event;
+    CGEventPostToPid(front, event);
+    return NULL;
+}
+
+/// Watches the keys for as long as an app is used, on a thread of its own so that they never wait for anything.
+static void watch_keys(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keys = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), pass_key, NULL);
+        if (!keys) return;
+        NSThread *thread = [[NSThread alloc] initWithBlock:^{
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(NULL, keys, 0), kCFRunLoopCommonModes);
+            [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {
+                BOOL is_used = NSProcessInfo.processInfo.systemUptime - used_at < USED_FOR;
+                if (!is_used && CGEventTapIsEnabled(keys) && !is_keyboard_taken()) CGEventTapEnable(keys, false);
+            }];
+            CFRunLoopRun();
+        }];
+        thread.qualityOfService = NSQualityOfServiceUserInteractive;
+        [thread start];
+    });
+    if (keys && !CGEventTapIsEnabled(keys)) CGEventTapEnable(keys, true);
 }
 
 /// An app may bring itself to the front, as many do to show an alert, and would then get what the person types. While an
-/// app is used behind the others, the front goes straight back to where the person is. With 0 any app may come.
-void bc_keep_front(pid_t app) {
+/// app is used behind the others, the front goes straight back to where the person is.
+static void keep_front(pid_t app, NSString *path) {
     static NSRunningApplication *front;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        find_symbols();
         front = NSWorkspace.sharedWorkspace.frontmostApplication;
         [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *change) {
             NSRunningApplication *now = change.userInfo[NSWorkspaceApplicationKey];
-            BOOL is_used = now.processIdentifier == used && NSProcessInfo.processInfo.systemUptime - used_at < USED_FOR;
-            if (is_used && front && !front.isTerminated && front.processIdentifier != now.processIdentifier && !did_person_switch()) bring_back(front);
+            BOOL is_used = now.processIdentifier == used || [now.bundleURL.path isEqual:opening];
+            BOOL is_by_itself = is_used && NSProcessInfo.processInfo.systemUptime - used_at < USED_FOR && !did_person_switch();
+            if (is_by_itself && front && !front.isTerminated && front.processIdentifier != now.processIdentifier) bring_back(front);
             else front = now;
         }];
     });
     used = app;
+    dispatch_async(dispatch_get_main_queue(), ^{ opening = path; });
     used_at = NSProcessInfo.processInfo.systemUptime;
+    if (app) watch_keys();
 }
+
+void bc_keep_front(pid_t app) { keep_front(app, nil); }
+
+void bc_keep_front_from(NSString *path) { keep_front(0, path); }
 
 static CGEventFlags flags_of(NSArray<NSString *> *mods) {
     CGEventFlags flags = 0;

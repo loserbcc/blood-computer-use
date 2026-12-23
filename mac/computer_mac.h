@@ -67,8 +67,11 @@ NSString *bc_words(NSNumber *ref);
 BOOL bc_perform(NSNumber *ref, NSString *deed);
 BOOL bc_write(NSNumber *ref, NSString *words, NSString *place);
 NSDictionary *bc_slide(uint32_t window, NSNumber *ref, double across, double down, NSString *end);
-/// Keeps an app that is used from coming to the front by itself. With 0 any app may come.
+/// Keeps an app that is used from coming to the front by itself, and from getting what the person types. With 0 any app
+/// may come.
 void bc_keep_front(pid_t app);
+/// The same for the app at `path`, which is about to be opened.
+void bc_keep_front_from(NSString *path);
 /// The person answered a question just now, so their last click was for that.
 void bc_was_answered(void);
 void bc_focus(uint32_t window, NSNumber *ref);
