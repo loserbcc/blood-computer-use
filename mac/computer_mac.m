@@ -55,7 +55,7 @@ static NSDictionary<NSString *, Deed> *deeds(void) {
             @"write": ^id(NSDictionary *ask) { return @(bc_write(ask[@"thing"], ask[@"text"], ask[@"place"])); },
             @"slide": ^id(NSDictionary *ask) { return bc_slide(window_of(ask), ask[@"thing"], number_of(ask, @"across"), number_of(ask, @"down"), ask[@"end"]); },
             @"focus": ^id(NSDictionary *ask) { bc_focus(window_of(ask), ask[@"thing"]); return nil; },
-            @"point": ^id(NSDictionary *ask) { bc_point(ask[@"window"], ask[@"moves"], [ask[@"real"] boolValue]); return nil; },
+            @"point": ^id(NSDictionary *ask) { bc_point(ask[@"window"], ask[@"thing"], ask[@"moves"], [ask[@"real"] boolValue]); return nil; },
             @"scroll": ^id(NSDictionary *ask) { bc_scroll(ask[@"window"], point_of(ask), number_of(ask, @"across"), number_of(ask, @"down"), [ask[@"real"] boolValue]); return nil; },
             @"strike": ^id(NSDictionary *ask) { bc_strike(ask[@"window"], ask[@"strokes"], [ask[@"real"] boolValue]); return nil; },
             @"enter": ^id(NSDictionary *ask) { bc_enter(ask[@"window"], ask[@"text"], [ask[@"real"] boolValue]); return nil; },

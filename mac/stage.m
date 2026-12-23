@@ -12,93 +12,206 @@ static void on_main(dispatch_block_t block) { dispatch_async(dispatch_get_main_q
 
 // MARK: The pointer
 
+/// The pointer of the agent, with its name, as other people's have in a shared document.
 @interface BCPointer : NSView
+@property (copy) NSString *who;
 @end
 
+static const CGFloat ARROW = 24;
+
 @implementation BCPointer {
+    CALayer *hand, *tag;
     CAShapeLayer *arrow;
+    CATextLayer *name;
     NSUInteger turn;
 }
 
 - (instancetype)init {
-    self = [super initWithFrame:NSMakeRect(0, 0, 22, 26)];
+    self = [super initWithFrame:NSZeroRect];
     self.wantsLayer = YES;
-    self.alphaValue = 0;
+    hand = [CALayer layer];
+    hand.opacity = 0;
     arrow = [CAShapeLayer layer];
     CGMutablePathRef path = CGPathCreateMutable();
-    CGPoint corners[] = {{3, 3}, {3, 19.5}, {7.6, 15.4}, {14.6, 15.2}};
+    CGPoint corners[] = {{0, 0}, {0, ARROW * 0.83}, {ARROW * 0.235, ARROW * 0.625}, {ARROW * 0.59, ARROW * 0.61}};
     CGPathAddLines(path, NULL, corners, 4);
     CGPathCloseSubpath(path);
     arrow.path = path;
     CGPathRelease(path);
     arrow.lineWidth = 2;
     arrow.lineJoin = kCALineJoinRound;
-    arrow.shadowOpacity = 0.28;
-    arrow.shadowRadius = 2.5;
-    arrow.shadowOffset = CGSizeMake(0, 1);
-    [self.layer addSublayer:arrow];
+    tag = [CALayer layer];
+    tag.cornerRadius = 9;
+    tag.anchorPoint = CGPointZero;
+    tag.position = CGPointMake(ARROW * 0.62, ARROW * 0.78);
+    name = [CATextLayer layer];
+    name.font = (__bridge CFTypeRef)[NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+    name.fontSize = 11;
+    [tag addSublayer:name];
+    for (CALayer *part in @[tag, arrow]) {
+        part.shadowOpacity = 0.3;
+        part.shadowRadius = 3;
+        part.shadowOffset = CGSizeMake(0, 1);
+        [hand addSublayer:part];
+    }
+    [self.layer addSublayer:hand];
     return self;
 }
 
 - (BOOL)isFlipped { return YES; }
 
-- (void)goTo:(NSPoint)point {
-    arrow.fillColor = NSColor.controlAccentColor.CGColor;
-    arrow.strokeColor = NSColor.whiteColor.CGColor;
-    // The tip is where the arrow starts.
-    NSPoint place = NSMakePoint(point.x - 3, point.y - 3);
-    if (self.alphaValue == 0) [self setFrameOrigin:NSMakePoint(place.x + 28, place.y + 28)];
-    NSUInteger now = ++turn;
-    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
-        context.duration = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 0 : 0.2;
-        context.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.25 :0.9 :0.3 :1];
-        [self.animator setFrameOrigin:place];
-        self.animator.alphaValue = 1;
-    }];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (now == self->turn) self.animator.alphaValue = 0;
-    });
+- (void)dress {
+    CGFloat scale = self.window.backingScaleFactor;
+    NSString *words = self.who.length ? self.who : @"Agent";
+    CGFloat width = ceil([words sizeWithAttributes:@{NSFontAttributeName: [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold]}].width);
+    arrow.fillColor = tag.backgroundColor = NSColor.controlAccentColor.CGColor;
+    arrow.strokeColor = name.foregroundColor = NSColor.whiteColor.CGColor;
+    arrow.contentsScale = name.contentsScale = scale;
+    name.string = words;
+    name.frame = CGRectMake(7, 2, width + 1, 14);
+    tag.bounds = CGRectMake(0, 0, width + 14, 18);
 }
 
-@end
+/// Goes to a place in a slight bow, as a hand does.
+- (void)goTo:(CGPoint)place in:(NSTimeInterval)duration {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self dress];
+    CGPoint from = hand.opacity > 0 ? ((CALayer *)(hand.presentationLayer ?: hand)).position : CGPointMake(place.x + 60, place.y + 46);
+    hand.position = place;
+    if (duration > 0) {
+        CGPoint middle = CGPointMake((from.x + place.x) / 2 + (from.y - place.y) * 0.12, (from.y + place.y) / 2 + (place.x - from.x) * 0.12);
+        CGMutablePathRef way = CGPathCreateMutable();
+        CGPathMoveToPoint(way, NULL, from.x, from.y);
+        CGPathAddQuadCurveToPoint(way, NULL, middle.x, middle.y, place.x, place.y);
+        CAKeyframeAnimation *glide = [CAKeyframeAnimation animationWithKeyPath:@"position"];
+        glide.path = way;
+        glide.calculationMode = kCAAnimationPaced;
+        glide.duration = duration;
+        glide.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.35 :0 :0.15 :1];
+        [hand addAnimation:glide forKey:@"glide"];
+        CGPathRelease(way);
+    } else {
+        [hand removeAnimationForKey:@"glide"];
+    }
+    [CATransaction commit];
+    [self fadeTo:1];
+    NSUInteger now = ++turn;
+    const double rest = 8;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rest * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (now == self->turn) [self fadeTo:0]; });
+}
 
-@interface BCFlipped : NSView
-@end
+- (void)fadeTo:(float)opacity {
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @(((CALayer *)(hand.presentationLayer ?: hand)).opacity);
+    fade.duration = 0.18;
+    hand.opacity = opacity;
+    [hand addAnimation:fade forKey:@"fade"];
+}
 
-@implementation BCFlipped
-- (BOOL)isFlipped { return YES; }
+/// The arrow dips and a ring opens where it clicks.
+- (void)press {
+    CABasicAnimation *dip = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    dip.toValue = @0.8;
+    dip.duration = 0.09;
+    dip.autoreverses = YES;
+    [arrow addAnimation:dip forKey:@"dip"];
+    CAShapeLayer *ring = [CAShapeLayer layer];
+    const CGFloat reach = 20;
+    CGPathRef circle = CGPathCreateWithEllipseInRect(CGRectMake(-reach, -reach, reach * 2, reach * 2), NULL);
+    ring.path = circle;
+    CGPathRelease(circle);
+    ring.position = hand.position;
+    ring.fillColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.28].CGColor;
+    ring.strokeColor = NSColor.controlAccentColor.CGColor;
+    ring.lineWidth = 1.5;
+    ring.opacity = 0;
+    [self.layer insertSublayer:ring below:hand];
+    CABasicAnimation *open = [CABasicAnimation animationWithKeyPath:@"transform.scale"], *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    open.fromValue = @0.2;
+    open.toValue = @1;
+    fade.fromValue = @1;
+    fade.toValue = @0;
+    CAAnimationGroup *both = [CAAnimationGroup animation];
+    both.animations = @[open, fade];
+    both.duration = 0.45;
+    both.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{ [ring removeFromSuperlayer]; }];
+    [ring addAnimation:both forKey:@"open"];
+    [CATransaction commit];
+}
+
 @end
 
 static NSPanel *panel;
 static BCPointer *pointer;
 
-/// Draws the pointer over a window, under whatever covers that window. `point` is on the screen, counted from its top.
+static void make_panel(void) {
+    if (panel) return;
+    panel = [[NSPanel alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:YES];
+    panel.opaque = NO;
+    panel.backgroundColor = NSColor.clearColor;
+    panel.hasShadow = NO;
+    panel.ignoresMouseEvents = YES;
+    // To a screen reader it would be an empty dialog as large as the screen.
+    panel.accessibilityElement = NO;
+    panel.accessibilityHidden = YES;
+    panel.hidesOnDeactivate = NO;
+    panel.releasedWhenClosed = NO;
+    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    panel.contentView = pointer = [BCPointer new];
+}
+
+/// Puts the panel right over what the point is on: the window, or a menu, sheet or popover of the same app, and so under
+/// whatever covers that.
+static void stack_panel(CGPoint point, uint32_t window) {
+    NSArray *all = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    NSNumber *owner = nil;
+    for (NSDictionary *one in all) if ([one[(id)kCGWindowNumber] unsignedIntValue] == window) owner = one[(id)kCGWindowOwnerPID];
+    for (NSDictionary *one in all) {
+        CGRect frame;
+        if (!owner || ![one[(id)kCGWindowOwnerPID] isEqual:owner] || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)one[(id)kCGWindowBounds], &frame) || !CGRectContainsPoint(frame, point)) continue;
+        panel.level = [one[(id)kCGWindowLayer] integerValue];
+        return [panel orderWindow:NSWindowAbove relativeTo:[one[(id)kCGWindowNumber] integerValue]];
+    }
+    panel.level = window ? NSNormalWindowLevel : NSStatusWindowLevel;
+    [panel orderWindow:NSWindowAbove relativeTo:window];
+}
+
+/// Takes the pointer to a place, counted from the top of the screen, and returns once it is there. Nobody has to wait for
+/// long: the way across a whole screen takes a quarter of a second.
 void bc_ghost(CGPoint point, uint32_t window) {
+    static CGPoint last;
+    static double at;
+    double now = NSProcessInfo.processInfo.systemUptime, far = hypot(point.x - last.x, point.y - last.y);
+    BOOL is_still = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion || (far < 4 && now - at < 8);
+    double duration = is_still ? 0 : MIN(0.28, 0.12 + far / 5000);
+    last = point;
+    at = now;
     on_main(^{
-        if (!panel) {
-            panel = [[NSPanel alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:YES];
-            panel.opaque = NO;
-            panel.backgroundColor = NSColor.clearColor;
-            panel.hasShadow = NO;
-            panel.ignoresMouseEvents = YES;
-            panel.hidesOnDeactivate = NO;
-            panel.releasedWhenClosed = NO;
-            panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorFullScreenAuxiliary;
-            pointer = [BCPointer new];
-            panel.contentView = [BCFlipped new];
-            [panel.contentView addSubview:pointer];
-        }
+        make_panel();
         CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
         for (NSScreen *screen in NSScreen.screens) {
             if (!NSPointInRect(NSMakePoint(point.x, top - point.y), screen.frame)) continue;
             [panel setFrame:screen.frame display:NO];
-            panel.level = window ? NSNormalWindowLevel : NSStatusWindowLevel;
-            [panel orderWindow:NSWindowAbove relativeTo:window];
-            [pointer goTo:NSMakePoint(point.x - NSMinX(screen.frame), point.y - (top - NSMaxY(screen.frame)))];
-            return;
+            stack_panel(point, window);
+            return [pointer goTo:CGPointMake(point.x - NSMinX(screen.frame), point.y - (top - NSMaxY(screen.frame))) in:duration];
         }
     });
+    usleep((useconds_t)(duration * 1e6));
 }
+
+/// Keeps the pointer with a drag, one short way after another.
+void bc_ghost_drag(CGPoint point) {
+    on_main(^{
+        CGRect screen = panel.frame;
+        CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
+        [pointer goTo:CGPointMake(point.x - CGRectGetMinX(screen), point.y - (top - CGRectGetMaxY(screen))) in:0];
+    });
+}
+
+void bc_ghost_press(void) { on_main(^{ [pointer press]; }); }
 
 // MARK: The menu bar
 
@@ -170,7 +283,13 @@ static atomic_bool is_stopped;
 
 @end
 
-void bc_work(NSString *app, NSString *who) { on_main(^{ [BCWorking.shared workIn:app by:who]; }); }
+void bc_work(NSString *app, NSString *who) {
+    on_main(^{
+        make_panel();
+        pointer.who = who;
+        [BCWorking.shared workIn:app by:who];
+    });
+}
 void bc_stay(void) { on_main(^{ [BCWorking.shared stay]; }); }
 /// Holds from now on, even when the main thread is busy.
 void bc_stop(void) {

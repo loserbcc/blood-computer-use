@@ -96,6 +96,7 @@ static void note(NSString *format, ...) {
     [self button:@"Later" does:@selector(later:) at:NSMakeRect(350, 440, 100, 28)];
     later = [self words:@"" at:NSMakeRect(460, 446, 120, 20)];
     [self button:@"New Window" does:@selector(open:) at:NSMakeRect(460, 508, 120, 28)];
+    [self button:@"New Event" does:@selector(popOver:) at:NSMakeRect(460, 474, 120, 28)];
 
     NSPopUpButton *size = [self add:[NSPopUpButton new] named:@"Size" at:NSMakeRect(240, 408, 120, 28)];
     [size addItemsWithTitles:@[@"Small", @"Medium", @"Large"]];
@@ -133,6 +134,20 @@ static void note(NSString *format, ...) {
 
     [window orderFrontRegardless];
     note(@"ready");
+}
+
+/// A popover that goes away with a click outside it, as that of an event in Calendar does.
+- (void)popOver:(NSButton *)button {
+    NSTextField *place = [NSTextField textFieldWithString:@""];
+    place.frame = NSMakeRect(20, 20, 200, 24);
+    place.accessibilityLabel = @"Location";
+    NSViewController *inside = [NSViewController new];
+    inside.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 64)];
+    [inside.view addSubview:place];
+    NSPopover *popover = [NSPopover new];
+    popover.contentViewController = inside;
+    popover.behavior = NSPopoverBehaviorTransient;
+    [popover showRelativeToRect:button.bounds ofView:button preferredEdge:NSRectEdgeMaxX];
 }
 
 - (NSMenu *)menuFor:(NSArray<NSString *> *)titles {

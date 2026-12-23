@@ -188,7 +188,8 @@ pub enum Ask {
     Write { thing: u64, text: str, place: Where },
     Slide { window: u32, thing: Option<u64>, across: f64, down: f64, end: Option<End> },
     Focus { window: u32, thing: Option<u64> },
-    Point { window: Option<u32>, moves: Vec<Move>, real: bool },
+    /// `thing` is what the moves start on, when that is known. Without it they start on whatever is in front there.
+    Point { window: Option<u32>, thing: Option<u64>, moves: Vec<Move>, real: bool },
     Scroll { window: Option<u32>, x: f64, y: f64, across: f64, down: f64, real: bool },
     Strike { window: Option<u32>, strokes: Vec<Stroke>, real: bool },
     Enter { window: Option<u32>, text: str, real: bool },

@@ -39,6 +39,52 @@ BCServed bc_served(uint32_t window) {
     return served;
 }
 
+// What an app hangs on a window, such as a popover or a sheet, is a window of its own, and a click on it that is sent to
+// the window below counts as one outside it.
+
+/// The window another hangs on, or 0.
+static uint32_t parent_of(uint32_t window) {
+    static uint32_t (*connection)(void);
+    static CFTypeRef (*query)(uint32_t, CFArrayRef, int32_t), (*result)(CFTypeRef);
+    static bool (*advance)(CFTypeRef);
+    static uint32_t (*parent)(CFTypeRef);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        connection = bc_symbol("SLSMainConnectionID");
+        query = bc_symbol("SLSWindowQueryWindows");
+        result = bc_symbol("SLSWindowQueryResultCopyWindows");
+        advance = bc_symbol("SLSWindowIteratorAdvance");
+        parent = bc_symbol("SLSWindowIteratorGetParentID");
+    });
+    if (!connection || !query || !result || !advance || !parent) return 0;
+    id found = CFBridgingRelease(query(connection(), (__bridge CFArrayRef)@[@(window)], 1));
+    id each = found ? CFBridgingRelease(result((__bridge CFTypeRef)found)) : nil;
+    return each && advance((__bridge CFTypeRef)each) ? parent((__bridge CFTypeRef)each) : 0;
+}
+
+/// The window all the ones a window hangs on lead to.
+uint32_t bc_base(uint32_t window) {
+    for (uint32_t above = parent_of(window); above; above = parent_of(window)) window = above;
+    return window;
+}
+
+/// The foremost of what hangs on a window, at a place on the screen when one is given, or the window itself.
+uint32_t bc_part(uint32_t window, const CGPoint *place) {
+    NSArray<NSDictionary *> *all = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenAboveWindow | kCGWindowListExcludeDesktopElements, window));
+    pid_t owner = bc_served(window).owner;
+    for (NSDictionary *info in all) {
+        CGRect frame;
+        if ([info[AX(kCGWindowOwnerPID)] intValue] != owner || [info[AX(kCGWindowAlpha)] doubleValue] == 0) continue;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[AX(kCGWindowBounds)], &frame) || (place && !CGRectContainsPoint(frame, *place))) continue;
+        uint32_t number = [info[AX(kCGWindowNumber)] unsignedIntValue];
+        if (bc_base(number) == window) return number;
+    }
+    return window;
+}
+
+/// Whether a window is not one of its own to a person, as the list under a field is not.
+BOOL bc_is_nameless(id window) { return [bc_text(bc_value(window, AX(kAXSubroleAttribute))) isEqual:AX(kAXUnknownSubrole)]; }
+
 /// The windows of an app as it has them itself.
 static NSArray<NSMutableDictionary *> *known_windows(NSRunningApplication *app) {
     NSMutableArray *known = [NSMutableArray array];
@@ -46,7 +92,7 @@ static NSArray<NSMutableDictionary *> *known_windows(NSRunningApplication *app) 
         uint32_t number = bc_window_number(window);
         NSDictionary *values = bc_read(window, @[AX(kAXTitleAttribute), AX(kAXPositionAttribute), AX(kAXSizeAttribute), AX(kAXMinimizedAttribute)]);
         CGRect place;
-        if (!number || !bc_rect(values, &place)) continue;
+        if (!number || !bc_rect(values, &place) || (bc_is_nameless(window) && bc_base(number) != number)) continue;
         NSString *state = [values[AX(kAXMinimizedAttribute)] isEqual:@YES] ? @"minimized" : app.isHidden ? @"hidden" : @"shown";
         [known addObject:[@{@"id": @(number), @"app": app.localizedName ?: @"An app", @"title": bc_text(values[AX(kAXTitleAttribute)]) ?: @"", @"place": bc_whole(place), @"state": state} mutableCopy]];
     }

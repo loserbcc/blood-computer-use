@@ -47,6 +47,9 @@ typedef struct {
 /// What the window server knows of a window. Refuses one that is gone, or that is not to be used.
 BCServed bc_served(uint32_t window);
 NSArray *bc_windows(void);
+uint32_t bc_base(uint32_t window);
+BOOL bc_is_nameless(id window);
+uint32_t bc_part(uint32_t window, const CGPoint *place);
 NSArray *bc_apps(void);
 NSDictionary *bc_open(NSString *path, NSArray<NSString *> *files);
 void bc_raise(uint32_t window);
@@ -75,10 +78,11 @@ void bc_keep_front_from(NSString *path);
 /// The person answered a question just now, so their last click was for that.
 void bc_was_answered(void);
 void bc_focus(uint32_t window, NSNumber *ref);
+uint32_t bc_window_of(uint32_t window, NSNumber *ref);
 
 // input.m
 
-void bc_point(NSNumber *window, NSArray<NSDictionary *> *moves, BOOL is_real);
+void bc_point(NSNumber *window, NSNumber *thing, NSArray<NSDictionary *> *moves, BOOL is_real);
 void bc_scroll(NSNumber *window, CGPoint from, double across, double down, BOOL is_real);
 void bc_strike(NSNumber *window, NSArray<NSDictionary *> *strokes, BOOL is_real);
 void bc_enter(NSNumber *window, NSString *words, BOOL is_real);
@@ -107,6 +111,8 @@ void bc_work(NSString *app, NSString *by);
 /// Keeps showing it while the work takes long.
 void bc_stay(void);
 void bc_ghost(CGPoint point, uint32_t window);
+void bc_ghost_drag(CGPoint point);
+void bc_ghost_press(void);
 BOOL bc_is_stopped(void);
 void bc_stop(void);
 void bc_resume(void);

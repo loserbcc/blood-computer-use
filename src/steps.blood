@@ -40,6 +40,8 @@ priv fn place_of(target: Target) -> (f64, f64) fails { Refusal } {
     }
 }
 
+priv fn thing_of(target: Target) -> Option<u64> { if target is .Thing { control, .. } { .Some(control.id) } else { .None } }
+
 priv fn has_target(given: std.json.Value) -> bool { has(given, "ref") || has(given, "at") || has(given, "name") || has(given, "role") }
 
 priv fn read(window: Window, whole: bool) -> View needs { Mac } fails { Refusal } { view_in(window, .None, whole)? }
@@ -150,21 +152,21 @@ priv fn act(mut s: Session, window: Window, given: std.json.Value) -> str needs 
 }
 
 /// Presses a button of the pointer somewhere, `count` times.
-priv fn point(window: Window, place: (f64, f64), kinds: (MoveKind, MoveKind), count: u32, mods: Vec<Mod>, real: bool) needs { Mac } fails { Refusal } {
-    let (x, y) = place
+priv fn point(window: Window, target: Target, kinds: (MoveKind, MoveKind), count: u32, mods: Vec<Mod>, real: bool) needs { Mac } fails { Refusal } {
+    let (x, y) = place_of(target)?
     let moves: Vec<Move> = [Move { kind: .Hover, x, y, clicks: 0, mods: mods.clone() }]
     for n in 1..=count {
         moves.push(Move { kind: kinds.0, x, y, clicks: n, mods: mods.clone() })
         moves.push(Move { kind: kinds.1, x, y, clicks: n, mods: mods.clone() })
     }
-    told(.Point { window: .Some(window.id), moves, real })?
+    told(.Point { window: .Some(window.id), thing: thing_of(target), moves, real })?
 }
 
 priv fn hover(s: Session, window: Window, given: std.json.Value, front: bool) -> str needs { Mac, Person } fails { Refusal } {
     allow(s, false, "")?
     let target = target(window, given)?
     let (x, y) = place_of(target)?
-    told(.Point { window: .Some(window.id), moves: [Move { kind: .Hover, x, y, clicks: 0, mods: [] }], real: front })?
+    told(.Point { window: .Some(window.id), thing: thing_of(target), moves: [Move { kind: .Hover, x, y, clicks: 0, mods: [] }], real: front })?
     settle(window)?
     "over ${name_of(target)}"
 }
@@ -177,7 +179,7 @@ priv fn click(s: Session, window: Window, given: std.json.Value, count: u32, fro
     let .Thing { control, .. } = target else {
         // Nothing says what is there.
         allow(s, false, "")?
-        point(window, place_of(target)?, (.Down, .Up), count, mods, front)?
+        point(window, target, (.Down, .Up), count, mods, front)?
         settle(window)?
         return "clicked $name"
     }
@@ -194,7 +196,7 @@ priv fn click(s: Session, window: Window, given: std.json.Value, count: u32, fro
         settle(window)?
         return if menu.is_empty() { "clicked $name${difference(window, control)}" } else { "opened $name, with ${choices(menu)}. Use choose to take one, or press Escape." }
     }
-    point(window, place_of(target)?, (.Down, .Up), count, mods, front)?
+    point(window, target, (.Down, .Up), count, mods, front)?
     settle(window)?
     "clicked $name${difference(window, control)}"
 }
@@ -229,7 +231,7 @@ priv fn open_menu(window: Window, target: Target, front: bool) -> str needs { Ma
         let menu = unfolded(control)?
         if !menu.is_empty() { return "opened the menu of $name, with ${choices(menu)}. Click one by its ref, or press Escape." }
     }
-    point(window, place_of(target)?, (.RightDown, .RightUp), 1, [], front)?
+    point(window, target, (.RightDown, .RightUp), 1, [], front)?
     settle(window)?
     "clicked $name with the other button"
 }
@@ -273,7 +275,7 @@ priv fn write_into(s: Session, window: Window, target: Target, text: str, place:
     let name = name_of(target)
     let .Thing { control, .. } = target else {
         allow(s, false, "")?
-        point(window, place_of(target)?, (.Down, .Up), 1, [], front)?
+        point(window, target, (.Down, .Up), 1, [], front)?
         if place == .Append { strike_all(window, [Stroke.read("cmd+down")?], front)? }
         if place == .Prepend { strike_all(window, [Stroke.read("cmd+up")?], front)? }
         told(.Enter { window: .Some(window.id), text: text.clone(), real: front })?
@@ -288,7 +290,7 @@ priv fn write_into(s: Session, window: Window, target: Target, text: str, place:
         // What will not be written into can still be typed into.
         if !answered<bool>(.Write { thing: control.id, text: text.clone(), place })? { told(.Enter { window: .Some(window.id), text: text.clone(), real: false })? }
     } else {
-        point(window, place_of(target)?, (.Down, .Up), 1, [], front)?
+        point(window, target, (.Down, .Up), 1, [], front)?
         let to = match place { .Replace => "cmd+a", .Append => "cmd+down", .Prepend => "cmd+up" }
         strike_all(window, [Stroke.read(to)?], front)?
         told(.Enter { window: .Some(window.id), text: text.clone(), real: front })?
@@ -468,7 +470,7 @@ priv fn drag(s: Session, window: Window, given: std.json.Value, front: bool) -> 
         moves.push(Move { kind: .Drag, x: ax + (bx - ax) * share, y: ay + (by - ay) * share, clicks: 1, mods: [] })
     }
     moves.push(Move { kind: .Up, x: bx, y: by, clicks: 1, mods: [] })
-    told(.Point { window: on, moves, real: front })?
+    told(.Point { window: on, thing: thing_of(from), moves, real: front })?
     settle(window)?
     "dragged ${name_of(from)} there"
 }

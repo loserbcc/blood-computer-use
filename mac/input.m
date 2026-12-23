@@ -83,9 +83,12 @@ void bc_focus_quietly(uint32_t window) {
     bytes[0x8A] = 0x01;
     memcpy(bytes + 0x3C, &window, sizeof window);
     sky_record(serial, bytes);
-    // An app behind others believes it only once its window is pressed, so it is, at no place at all. This would close
-    // an open popover, so it is done once.
-    if (atomic_exchange(&keyed, window) == window) return;
+    // An app behind others believes it only once its window is pressed, so it is, at no place at all. An open popover would
+    // close when anything but itself is pressed.
+    uint32_t base = bc_base(window);
+    if (atomic_exchange(&keyed, base) == base) return;
+    window = bc_part(base, NULL);
+    memcpy(bytes + 0x3C, &window, sizeof window);
     bytes[0x8A] = 0;
     bytes[0x3A] = 0x10;
     memset(bytes + 0x20, 0xFF, 0x10);
@@ -97,10 +100,11 @@ void bc_focus_quietly(uint32_t window) {
 
 // MARK: Where events go
 
+/// Places are counted from `origin`. `corner` is that of the window that gets the event, which may hang on the one meant.
 typedef struct {
     uint32_t window;
     pid_t owner;
-    CGPoint origin;
+    CGPoint origin, corner;
     BOOL is_real;
 } Aim;
 
@@ -109,7 +113,19 @@ static Aim aim_at(NSNumber *window, BOOL is_real) {
     find_symbols();
     if (!window) return (Aim){.is_real = YES};
     BCServed served = bc_served(window.unsignedIntValue);
-    return (Aim){window.unsignedIntValue, served.owner, served.bounds.origin, is_real};
+    return (Aim){window.unsignedIntValue, served.owner, served.bounds.origin, served.bounds.origin, is_real};
+}
+
+static CGPoint on_screen(CGPoint local, Aim aim) { return CGPointMake(aim.origin.x + local.x, aim.origin.y + local.y); }
+
+/// The same, for the pointer: it goes to the window a thing is in, or to whatever of the window is in front at a place.
+static Aim aim_at_place(NSNumber *window, NSNumber *thing, CGPoint local, BOOL is_real) {
+    Aim aim = aim_at(window, is_real);
+    if (is_real) return aim;
+    CGPoint place = on_screen(local, aim);
+    aim.window = thing ? bc_window_of(aim.window, thing) : bc_part(aim.window, &place);
+    aim.corner = bc_served(aim.window).bounds.origin;
+    return aim;
 }
 
 static CGEventSourceRef own_source(void) {
@@ -237,7 +253,7 @@ static CGEventFlags flags_of(NSArray<NSString *> *mods) {
 
 // MARK: The pointer
 
-static void deliver_pointer(CGEventRef event, CGPoint local, CGMouseButton button, Aim aim) {
+static void deliver_pointer(CGEventRef event, CGMouseButton button, Aim aim) {
     if (aim.is_real) return CGEventPost(kCGHIDEventTap, event);
     CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, aim.window);
     CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, aim.window);
@@ -249,7 +265,8 @@ static void deliver_pointer(CGEventRef event, CGPoint local, CGMouseButton butto
     // Apps made of web pages trust only an event that says whose it is, and which window's.
     sky_set_field(event, target_process, aim.owner);
     sky_set_field(event, target_window, aim.window);
-    sky_set_place(event, local.x, local.y);
+    CGPoint place = CGEventGetLocation(event);
+    sky_set_place(event, place.x - aim.corner.x, place.y - aim.corner.y);
     sky_post(aim.owner, event);
 }
 
@@ -263,8 +280,7 @@ static void send_move(NSString *kind, NSDictionary *move, CGPoint local, CGPoint
                   @"right_down": @(kCGEventRightMouseDown), @"right_up": @(kCGEventRightMouseUp)};
     });
     CGMouseButton button = [kind hasPrefix:@"right"] ? kCGMouseButtonRight : kCGMouseButtonLeft;
-    CGPoint place = CGPointMake(aim.origin.x + local.x, aim.origin.y + local.y);
-    CGEventRef event = CGEventCreateMouseEvent(aim.is_real ? NULL : own_source(), types[kind].unsignedIntValue, place, button);
+    CGEventRef event = CGEventCreateMouseEvent(aim.is_real ? NULL : own_source(), types[kind].unsignedIntValue, on_screen(local, aim), button);
     if (!event) return;
     CGEventSetIntegerValueField(event, kCGMouseEventClickState, MAX(1, [move[@"clicks"] integerValue]));
     CGEventFlags flags = flags_of(move[@"mods"]);
@@ -275,15 +291,15 @@ static void send_move(NSString *kind, NSDictionary *move, CGPoint local, CGPoint
         CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, lround(local.y - last.y));
     }
     CGEventSetFlags(event, flags);
-    deliver_pointer(event, local, button, aim);
+    deliver_pointer(event, button, aim);
     CFRelease(event);
 }
 
-void bc_point(NSNumber *window, NSArray<NSDictionary *> *moves, BOOL is_real) {
+void bc_point(NSNumber *window, NSNumber *thing, NSArray<NSDictionary *> *moves, BOOL is_real) {
     if (!moves.count) return;
-    Aim aim = aim_at(window, is_real);
     CGPoint last = place_of(moves[0]), before = CGPointZero;
-    bc_ghost(CGPointMake(aim.origin.x + last.x, aim.origin.y + last.y), aim.window);
+    Aim aim = aim_at_place(window, thing, last, is_real);
+    bc_ghost(on_screen(last, aim), aim.window);
     if (aim.is_real) {
         CGEventRef now = CGEventCreate(NULL);
         before = CGEventGetLocation(now);
@@ -297,6 +313,8 @@ void bc_point(NSNumber *window, NSArray<NSDictionary *> *moves, BOOL is_real) {
     dispatch_once(&once, ^{ pauses = @{@"hover": @20000, @"down": @30000, @"right_down": @30000, @"drag": @8000, @"up": @60000, @"right_up": @60000}; });
     for (NSDictionary *move in moves) {
         CGPoint local = place_of(move);
+        if ([move[@"kind"] hasSuffix:@"down"]) bc_ghost_press();
+        if ([move[@"kind"] isEqual:@"drag"]) bc_ghost_drag(on_screen(local, aim));
         send_move(move[@"kind"], move, local, last, aim);
         last = local;
         usleep(pauses[move[@"kind"]].unsignedIntValue);
@@ -308,16 +326,16 @@ void bc_point(NSNumber *window, NSArray<NSDictionary *> *moves, BOOL is_real) {
 }
 
 void bc_scroll(NSNumber *window, CGPoint from, double across, double down, BOOL is_real) {
-    Aim aim = aim_at(window, is_real);
+    Aim aim = aim_at_place(window, nil, from, is_real);
     if (!aim.is_real) bc_focus_quietly(aim.window);
-    CGPoint place = CGPointMake(aim.origin.x + from.x, aim.origin.y + from.y);
+    CGPoint place = on_screen(from, aim);
     const double most = 120;
     int steps = MAX(1, (int)ceil(MAX(fabs(across), fabs(down)) / most));
     for (int n = 0; n < steps; n++) {
         CGEventRef event = CGEventCreateScrollWheelEvent2(aim.is_real ? NULL : own_source(), kCGScrollEventUnitPixel, 2, (int32_t)(-down / steps), (int32_t)(-across / steps), 0);
         if (!event) return;
         CGEventSetLocation(event, place);
-        deliver_pointer(event, from, kCGMouseButtonLeft, aim);
+        deliver_pointer(event, kCGMouseButtonLeft, aim);
         CFRelease(event);
         usleep(8000);
     }

@@ -165,6 +165,14 @@ def check_menus(tools, start):
     got(start, ["menu Reset"])
 
 
+def check_popovers(tools, start):
+    """A popover is a window of its own, and closes when the one below it is clicked."""
+    tools.act({"do": "click", "role": "button", "name": "New Event"}, {"do": "click", "role": "textbox", "name": "Location"})
+    contains(tools.act({"do": "type", "text": "Ferry Building"}), "typed 14 characters")
+    contains(tools("view", window=APP)["text"], 'textbox "Location"', "Ferry Building")
+    contains(tools.act({"do": "click", "role": "textbox", "name": "Name"}), 'gone: textbox "Location"')
+
+
 def check_letter(tools, start):
     """The person goes on writing while the used app has a menu open, which would take the keyboard."""
     contains(tools.act({"do": "right_click", "role": "button", "name": "Count"}), "opened the menu of “Count”")

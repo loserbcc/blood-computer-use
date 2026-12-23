@@ -377,6 +377,21 @@ static NSString *default_button(id window) {
     return button ? bc_text(bc_value(button, AX(kAXTitleAttribute))) : nil;
 }
 
+/// What is in the windows without a title that hang on one, such as the suggestions under a field. Most apps do not say that
+/// they have them, and what is in them would be missed.
+static NSArray<NSMutableDictionary *> *hanging_on(uint32_t number, id app, Walk walk, id keyed) {
+    NSMutableArray *controls = [NSMutableArray array];
+    for (id window in bc_elements(app, AX(kAXChildrenAttribute))) {
+        uint32_t other = bc_is_nameless(window) ? bc_window_number(window) : 0;
+        if (!other || other == number || bc_base(other) != number) continue;
+        for (NSMutableDictionary *control in walked(window, walk, keyed)[@"controls"]) {
+            control[@"depth"] = @([control[@"depth"] intValue] + 1);
+            [controls addObject:control];
+        }
+    }
+    return controls;
+}
+
 NSDictionary *bc_view(uint32_t number, NSNumber *within, BOOL is_whole) {
     id window = bc_window(number);
     pid_t owner = bc_served(number).owner;
@@ -398,9 +413,11 @@ NSDictionary *bc_view(uint32_t number, NSNumber *within, BOOL is_whole) {
             walk = walked(root, (Walk){number, bc_frame(window), is_whole, NO}, keyed);
         }
     }
+    NSArray *controls = walk[@"controls"];
+    if (!within) controls = [controls arrayByAddingObjectsFromArray:hanging_on(number, app, (Walk){number, bc_frame(window), is_whole, NO}, keyed)];
     NSMutableDictionary *view = [@{
         @"app": [NSRunningApplication runningApplicationWithProcessIdentifier:owner].localizedName ?: @"", @"title": bc_text(bc_value(window, AX(kAXTitleAttribute))) ?: @"", @"place": bc_whole(bc_frame(window)),
-        @"controls": walk[@"controls"], @"part": walk[@"part"],
+        @"controls": controls, @"part": walk[@"part"],
     } mutableCopy];
     view[@"default_button"] = default_button(window);
     return view;
@@ -469,6 +486,14 @@ static BOOL act(id element, NSNumber *ref, NSArray<NSString *> *actions) {
     return NO;
 }
 
+/// Shows the person where something is about to be done.
+static void show_place(BCKnown *one, BOOL is_press) {
+    CGRect frame = bc_frame(one.element);
+    if (CGRectIsEmpty(frame) || CGRectIsNull(frame)) return;
+    bc_ghost(CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame)), one.window);
+    if (is_press) bc_ghost_press();
+}
+
 BOOL bc_perform(NSNumber *ref, NSString *deed) {
     static NSDictionary<NSString *, NSArray *> *actions;
     static dispatch_once_t once;
@@ -478,6 +503,7 @@ BOOL bc_perform(NSNumber *ref, NSString *deed) {
     BCKnown *one = found(ref);
     id element = one.element;
     bc_keep_front(bc_served(one.window).owner);
+    if (![deed isEqual:@"reveal"]) show_place(one, YES);
     if (actions[deed]) return act(element, ref, actions[deed]);
     if ([deed isEqual:@"select"]) return bc_can_set(element, AX(kAXSelectedAttribute)) && bc_set(element, AX(kAXSelectedAttribute), @YES);
     for (NSString *name in @[AX(kAXDisclosingAttribute), AX(kAXExpandedAttribute)]) if (bc_can_set(element, name) && bc_set(element, name, @([deed isEqual:@"expand"]))) return YES;
@@ -503,6 +529,7 @@ BOOL bc_write(NSNumber *ref, NSString *words, NSString *place) {
     NSDictionary *values = bc_read(element, @[AX(kAXRoleAttribute), AX(kAXSubroleAttribute), AX(kAXValueAttribute)]);
     id value = values[AX(kAXValueAttribute)];
     if ([value isKindOfClass:NSNumber.class] && ![writable containsObject:bc_text(values[AX(kAXRoleAttribute)]) ?: @""]) return write_number(element, ref, value, words);
+    show_place(one, NO);
     bc_focus(one.window, ref);
     if ([bc_text(values[AX(kAXSubroleAttribute)]) isEqual:SECRET]) {
         bc_select_text(element, 0, [bc_value(element, AX(kAXNumberOfCharactersAttribute)) unsignedIntegerValue]);
@@ -579,6 +606,12 @@ NSDictionary *bc_slide(uint32_t window, NSNumber *ref, double across, double dow
     return @{@"moved": @((BOOL)(now != was)), @"above": @(hidden * now), @"below": @(hidden * (1 - now))};
 }
 
+/// The window a thing is in: the one it was found in, or what hangs on that, such as a popover.
+uint32_t bc_window_of(uint32_t window, NSNumber *ref) {
+    uint32_t part = bc_window_number(found(ref).element);
+    return part && bc_base(part) == window ? part : window;
+}
+
 /// Has keys sent to an app go to this window of it, and to one thing in it, while the person's own keys stay where they
 /// are.
 void bc_focus(uint32_t number, NSNumber *ref) {
@@ -591,7 +624,7 @@ void bc_focus(uint32_t number, NSNumber *ref) {
     // To accessibility the window of an app behind others looks as if it had the keys. Only once the window server says
     // so do its shortcuts and menus work on what is in it.
     if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != bc_served(number).owner) {
-        bc_focus_quietly(number);
+        bc_focus_quietly(ref ? bc_window_of(number, ref) : number);
         usleep(15000);
     }
     if (!ref) return;
