@@ -27,8 +27,9 @@ static void note(NSString *format, ...) {
     NSRectFill(self.bounds);
 }
 - (void)note:(NSString *)what at:(NSEvent *)event {
-    NSPoint place = [self convertPoint:event.locationInWindow fromView:nil];
-    note(@"canvas %@ %.0f,%.0f", what, place.x, place.y);
+    // From the corner of the window, as in a picture of it. Title bars are not as high on every macOS.
+    NSPoint place = event.locationInWindow;
+    note(@"canvas %@ %.0f,%.0f", what, place.x, self.window.frame.size.height - place.y);
 }
 - (void)mouseDown:(NSEvent *)event { [self note:[NSString stringWithFormat:@"down%ld", event.clickCount] at:event]; }
 - (void)mouseUp:(NSEvent *)event { [self note:@"up" at:event]; }
@@ -142,12 +143,22 @@ static void note(NSString *format, ...) {
     place.frame = NSMakeRect(20, 20, 200, 24);
     place.accessibilityLabel = @"Location";
     NSViewController *inside = [NSViewController new];
-    inside.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 64)];
+    inside.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 128)];
     [inside.view addSubview:place];
+    [inside.view addSubview:[self picker:@"Day" showing:NSDatePickerElementFlagYearMonthDay at:NSMakeRect(20, 56, 200, 24)]];
+    [inside.view addSubview:[self picker:@"Time" showing:NSDatePickerElementFlagHourMinute at:NSMakeRect(20, 88, 200, 24)]];
     NSPopover *popover = [NSPopover new];
     popover.contentViewController = inside;
     popover.behavior = NSPopoverBehaviorTransient;
     [popover showRelativeToRect:button.bounds ofView:button preferredEdge:NSRectEdgeMaxX];
+}
+
+- (NSDatePicker *)picker:(NSString *)name showing:(NSDatePickerElementFlags)parts at:(NSRect)frame {
+    NSDatePicker *picker = [[NSDatePicker alloc] initWithFrame:frame];
+    picker.datePickerElements = parts;
+    picker.dateValue = [NSCalendar.currentCalendar dateWithEra:1 year:2026 month:3 day:14 hour:9 minute:0 second:0 nanosecond:0];
+    picker.accessibilityLabel = name;
+    return picker;
 }
 
 - (NSMenu *)menuFor:(NSArray<NSString *> *)titles {

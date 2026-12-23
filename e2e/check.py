@@ -173,6 +173,17 @@ def check_popovers(tools, start):
     contains(tools.act({"do": "click", "role": "textbox", "name": "Name"}), 'gone: textbox "Location"')
 
 
+def check_dates(tools, start):
+    """A date is read and set whole, however it is written and whichever parts of it the field shows."""
+    contains(tools.act({"do": "click", "role": "button", "name": "New Event"}), 'date "Day"', "2026-03-14", 'date "Time"', "09:00")
+    day, time = {"do": "type", "role": "date", "name": "Day"}, {"do": "type", "role": "date", "name": "Time"}
+    contains(tools.act({**time, "text": "12:00"}, {**day, "text": "2026-12-27"}), "which is now “12:00”", "which is now “2026-12-27”")
+    contains(tools.act({**time, "text": "1:30 PM"}, {**day, "text": "June 5, 2027"}), "which is now “13:30”", "which is now “2027-06-05”")
+    contains(tools.act({**time, "text": "2026-12-27"}), "takes a time, such as 12:00")
+    contains(tools.act({**day, "text": "soon"}), "takes a date, such as 2026-12-27")
+    tools.act({"do": "click", "role": "textbox", "name": "Name"})
+
+
 def check_letter(tools, start):
     """The person goes on writing while the used app has a menu open, which would take the keyboard."""
     contains(tools.act({"do": "right_click", "role": "button", "name": "Count"}), "opened the menu of “Count”")
@@ -185,9 +196,9 @@ def check_letter(tools, start):
 def check_canvas(tools, start):
     """What accessibility knows nothing of is used by its places in a picture."""
     tools.act({"do": "click", "at": [500, 400]}, {"do": "double_click", "at": [510, 410]}, {"do": "right_click", "at": [520, 420]})
-    got(start, ["canvas down1 160,158", "canvas up 160,158", "canvas down1 170,168", "canvas down2 170,168", "canvas right 180,178"])
+    got(start, ["canvas down1 500,400", "canvas up 500,400", "canvas down1 510,410", "canvas down2 510,410", "canvas right 520,420"])
     tools.act({"do": "drag", "at": [400, 300], "to": {"at": [600, 500]}})
-    got(start, ["canvas down1 60,58", "canvas drag 160,158", "canvas up 260,258"])
+    got(start, ["canvas down1 400,300", "canvas drag 500,400", "canvas up 600,500"])
     tools.act({"do": "scroll", "at": [500, 400], "amount": 0.5}, {"do": "click", "at": [500, 400]}, {"do": "press", "key": "j"})
     got(start, ["canvas wheel down", "canvas key j"])
     # An app that listens for keys itself hears each of them.

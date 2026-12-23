@@ -14,6 +14,7 @@ static const NSUInteger MANY_ROWS = 60;
 static const int LOOKS = 5;
 static NSString *const EDITABLE = @"AXContentEditable";
 static NSString *const SECRET = @"AXSecureTextField";
+static NSString *const DATE = @"AXDateTimeArea";
 
 static NSSet<NSString *> *skipped, *window_buttons, *writable, *selectable, *passive, *clipping, *floating, *nameless, *settable;
 static NSArray<NSString *> *names, *menu_names;
@@ -66,6 +67,66 @@ __attribute__((constructor)) static void make(void) {
 
 static NSString *role_of(id element) { return bc_text(bc_value(element, AX(kAXRoleAttribute))); }
 static BOOL is_row(NSString *role) { return [role isEqual:@"AXRow"] || [role isEqual:@"AXCell"]; }
+
+// MARK: Dates
+
+/// Which parts of a date a field shows, as bits. A field with a time only still holds a whole date.
+typedef NS_OPTIONS(NSUInteger, Parts) { HAS_TIME = 1 << 2, HAS_SECONDS = 1 << 1, HAS_MONTH = 1 << 6, HAS_DAY = 1 << 5 };
+
+static Parts parts_of(id element) {
+    NSNumber *parts = bc_value(element, @"AXDateTimeComponents");
+    return [parts isKindOfClass:NSNumber.class] ? parts.unsignedIntegerValue : HAS_TIME | HAS_MONTH | HAS_DAY;
+}
+
+static NSDateFormatter *formatter(NSString *pattern) {
+    NSDateFormatter *made = [NSDateFormatter new];
+    made.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    made.dateFormat = pattern;
+    return made;
+}
+
+/// The date a field holds, in one way whatever the person's own is, such as “2026-12-27” or “12:00”.
+static NSString *date_in(id element) {
+    NSDate *date = bc_value(element, AX(kAXValueAttribute));
+    if (![date isKindOfClass:NSDate.class]) return nil;
+    Parts parts = parts_of(element);
+    NSMutableArray *patterns = [NSMutableArray array];
+    if (parts & HAS_MONTH) [patterns addObject:parts & HAS_DAY ? @"yyyy-MM-dd" : @"yyyy-MM"];
+    if (parts & HAS_TIME) [patterns addObject:parts & HAS_SECONDS ? @"HH:mm:ss" : @"HH:mm"];
+    return patterns.count ? [formatter([patterns componentsJoinedByString:@" "]) stringFromDate:date] : nil;
+}
+
+/// The date in some words, however a person would write it, or nil if none of `parts` is in them. The rest stays as it is
+/// in `before`.
+static NSDate *date_of(NSString *words, NSDate *before, Parts parts) {
+    NSCalendar *calendar = NSCalendar.currentCalendar;
+    const NSCalendarUnit days = NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay, times = NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond;
+    NSDictionary<NSString *, NSNumber *> *ways = @{
+        @"yyyy-MM-dd HH:mm:ss": @(days | times), @"yyyy-MM-dd HH:mm": @(days | times), @"yyyy-MM-dd h:mm a": @(days | times), @"yyyy-MM-dd": @(days),
+        @"HH:mm:ss": @(times), @"HH:mm": @(times), @"h:mm a": @(times), @"h:mma": @(times), @"h a": @(times), @"ha": @(times),
+    };
+    NSDate *found = nil;
+    NSCalendarUnit said = 0;
+    for (NSString *pattern in ways) {
+        NSDate *read = [formatter(pattern) dateFromString:words];
+        if (read) found = read, said = ways[pattern].unsignedIntegerValue;
+    }
+    if (!found) {
+        NSTextCheckingResult *match = [[NSDataDetector dataDetectorWithTypes:NSTextCheckingTypeDate error:NULL] firstMatchInString:words options:0 range:NSMakeRange(0, words.length)];
+        if (match.range.length != words.length) return nil;
+        found = match.date;
+        // Words without a time are read as noon, and it cannot be told from one that was said.
+        BOOL has_time = [words rangeOfString:@"\\d:\\d|\\d ?[ap]\\.?m|noon|midnight" options:NSRegularExpressionSearch | NSCaseInsensitiveSearch].location != NSNotFound;
+        said = has_time ? days | times : days;
+    }
+    said &= (parts & HAS_MONTH ? days : 0) | (parts & HAS_TIME ? times : 0);
+    if (!said) return nil;
+    NSDateComponents *whole = [calendar components:days | times fromDate:before], *new = [calendar components:said fromDate:found];
+    for (NSNumber *unit in @[@(NSCalendarUnitYear), @(NSCalendarUnitMonth), @(NSCalendarUnitDay), @(NSCalendarUnitHour), @(NSCalendarUnitMinute), @(NSCalendarUnitSecond)]) {
+        if (said & unit.unsignedIntegerValue) [whole setValue:[new valueForComponent:unit.unsignedIntegerValue] forComponent:unit.unsignedIntegerValue];
+    }
+    return [calendar dateFromComponents:whole];
+}
 
 /// The first `LONGEST` units of some words, without cutting a letter in two.
 static NSString *cut(NSString *words) {
@@ -158,7 +219,7 @@ static NSString *marked(id element) {
     return visible ? bc_text(bc_answer(element, AX(kAXStringForRangeParameterizedAttribute), visible)) : nil;
 }
 
-static NSString *words_in(id element) { return bc_text(bc_value(element, AX(kAXValueAttribute))) ?: marked(element) ?: @""; }
+static NSString *words_in(id element) { return bc_text(bc_value(element, AX(kAXValueAttribute))) ?: date_in(element) ?: marked(element) ?: @""; }
 
 /// What something without a name shows: the words or pictures in it, or its help.
 static NSString *guessed(id element, NSArray *children) {
@@ -173,6 +234,11 @@ static NSString *guessed(id element, NSArray *children) {
     if (words.count) return [words componentsJoinedByString:@" "];
     NSString *help = bc_text(bc_value(element, AX(kAXHelpAttribute)));
     if (help) return help;
+    // Nothing else tells the start of an event from its end. Those that begin so were given by nobody.
+    if ([role_of(element) isEqual:DATE]) {
+        NSString *given = bc_text(bc_value(element, AX(kAXIdentifierAttribute)));
+        return [given hasPrefix:@"_NS"] ? nil : given;
+    }
     // The name of one of Apple's own symbols says what a button with only a picture does.
     NSString *symbol = bc_text(bc_value(element, AX(kAXIdentifierAttribute)));
     if (!symbol || symbol.length > 60 || ![NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]) return nil;
@@ -264,7 +330,7 @@ static NSMutableDictionary *control_of(id element, NSString *role, NSDictionary 
     NSArray *can = is_disabled ? @[] : abilities(element, role, kind, values);
     if (can.count) control[@"can"] = can;
     if (!is_secret) {
-        NSString *words = bc_text(values[AX(kAXValueAttribute)]);
+        NSString *words = bc_text(values[AX(kAXValueAttribute)]) ?: [role isEqual:DATE] ? date_in(element) : nil;
         if (!words && ([writable containsObject:role] || [kind isEqual:EDITABLE])) words = marked(element);
         if (words.length > LONGEST) control[@"cut"] = @YES;
         control[@"value"] = cut(words);
@@ -333,6 +399,8 @@ static NSDictionary *walked(id root, Walk walk, id keyed) {
         NSString *role = bc_text(values[AX(kAXRoleAttribute)]), *kind = bc_text(values[AX(kAXSubroleAttribute)]);
         if (!role || [skipped containsObject:role] || (kind && [window_buttons containsObject:kind])) continue;
         NSArray *children = [values[AX(kAXChildrenAttribute)] isKindOfClass:NSArray.class] ? values[AX(kAXChildrenAttribute)] : @[];
+        // An app with documents makes its File menu when first asked for it, and says only the next time what is in it.
+        if (!children.count && [role isEqual:@"AXMenu"]) children = bc_elements(step.element, AX(kAXChildrenAttribute));
         CGRect place = CGRectNull, clip = [floating containsObject:role] ? CGRectInfinite : step.clip;
         BOOL has_place = bc_rect(values, &place);
         BOOL is_hidden = has_place && place.size.width > 0 && place.size.height > 0 && !CGRectIntersectsRect(place, clip);
@@ -521,6 +589,14 @@ static BOOL write_number(id element, NSNumber *ref, NSNumber *before, NSString *
     });
 }
 
+static void write_date(id element, NSNumber *ref, NSDate *before, NSString *words) {
+    Parts parts = parts_of(element);
+    NSDate *wanted = date_of(words, before, parts);
+    if (!wanted) bc_refuse(@"e%@ takes %@.", ref, parts & HAS_MONTH ? parts & HAS_TIME ? @"a date and a time, such as 2026-12-27 12:00" : @"a date, such as 2026-12-27" : @"a time, such as 12:00");
+    bc_set(element, AX(kAXValueAttribute), wanted);
+    if (!comes_true(^BOOL { return [bc_value(element, AX(kAXValueAttribute)) isEqual:wanted]; })) bc_refuse(@"e%@ did not take that, and now has “%@”.", ref, date_in(element));
+}
+
 /// Writes into a field as an input method would. NO means that the field still has what it had, and is ready to be typed
 /// in.
 BOOL bc_write(NSNumber *ref, NSString *words, NSString *place) {
@@ -530,6 +606,10 @@ BOOL bc_write(NSNumber *ref, NSString *words, NSString *place) {
     id value = values[AX(kAXValueAttribute)];
     if ([value isKindOfClass:NSNumber.class] && ![writable containsObject:bc_text(values[AX(kAXRoleAttribute)]) ?: @""]) return write_number(element, ref, value, words);
     show_place(one, NO);
+    if ([value isKindOfClass:NSDate.class]) {
+        write_date(element, ref, value, words);
+        return YES;
+    }
     bc_focus(one.window, ref);
     if ([bc_text(values[AX(kAXSubroleAttribute)]) isEqual:SECRET]) {
         bc_select_text(element, 0, [bc_value(element, AX(kAXNumberOfCharactersAttribute)) unsignedIntegerValue]);

@@ -302,6 +302,8 @@ priv fn write_into(s: Session, window: Window, target: Target, text: str, place:
 /// Says so when a field does not have what was typed.
 priv fn doubt(control: Control, text: str) -> str needs { Mac } {
     let .Ok(.Some(now)) = try asked<str>(.Words { thing: control.id }) else { return "" }
+    // A date reads in one way, however it was typed.
+    if control.role == "DateTimeArea" { return ", which is now “$now”" }
     if one_line(now).contains(one_line(text)) { "" } else { ", though it now reads “${short(now)}”" }
 }
 
@@ -390,7 +392,7 @@ priv fn take_menu(s: Session, window: Window, given: std.json.Value) -> str need
         let level = [n for n in start..end if menu[n].role == "MenuItem" && menu[n].depth == depth]
         let items = [menu[n].clone() for n in level]
         let found = matching(items, .Some(name.clone()), .None)
-        if found.is_empty() { fail refused("There is no “$name” there. There are ${choices(items)}.") }
+        if found.is_empty() { fail refused("There is no “$name” there. ${if items.is_empty() { "That menu is empty" } else { "There are ${choices(items)}" }}.") }
         at = level[found[0]]
         start = at + 1
         end = start + count_inside(menu, start, depth)

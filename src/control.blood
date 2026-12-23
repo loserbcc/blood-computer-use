@@ -28,6 +28,7 @@ priv fn role_of(control: Control) -> str {
         "MenuButton" => "menu button",
         "RadioButton" => "radio",
         "StaticText" => "text",
+        "DateTimeArea" => "date",
         "MenuItem" | "MenuBarItem" => "menuitem",
         "DisclosureTriangle" => "disclosure",
         "WebArea" => "page",
