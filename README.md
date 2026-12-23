@@ -8,7 +8,7 @@ the window you are in stay yours.
   step the agent is told what changed. Screenshots are there for what words do not show.
 - **You stay in charge.** The menu bar shows which app is being used and by whom, with a Stop. By default you are asked
   before something is sent, bought, published or deleted.
-- **For any agent or language.** An MCP server, a command line program, a C library and a [Blood](https://blood-lang.org)
+- **For any agent or language.** An opencode plugin, an MCP server, a command line program, a C library and a [Blood](https://blood-lang.org)
   package, all with the same six tools.
 
 It needs an Apple silicon Mac with macOS 15 or later. It is written in Blood, with Objective-C where it talks to macOS.
@@ -25,7 +25,33 @@ cd computer-use-macos-arm64
 (Screen Recording). macOS gives this to the app that starts the program, such as Terminal or your editor, so that is the
 one to turn on.
 
-Then add it to your agent. In Claude Code and in Codex:
+Then add it to your agent.
+
+**opencode** 2. A plugin comes with the download, so one link sets it all up:
+
+```sh
+mkdir -p ~/.config/opencode/plugins
+ln -s "$PWD/opencode" ~/.config/opencode/plugins/computer-use
+```
+
+The agent now has `mac_view`, `mac_act` and the others as tools of its own, and is told how to use them. Pictures from
+`mac_look` go to the model. opencode does not ask before it uses them, in the plan agent either, and leaves that to the
+program. Your own rules hold for them as for any tool. These have the plan agent ask, and turn scripts off:
+
+```json
+{
+  "permissions": [{ "action": "mac_script", "resource": "*", "effect": "deny" }],
+  "agents": { "plan": { "permissions": [{ "action": "mac_act", "resource": "*", "effect": "ask" }] } }
+}
+```
+
+To use another [mode](#what-it-may-do), name the plugin in `opencode.json` in place of the link:
+
+```json
+{ "plugins": [{ "package": "/path/to/computer-use-macos-arm64/opencode", "options": { "mode": "full" } }] }
+```
+
+**Claude Code** and **Codex**:
 
 ```sh
 claude mcp add mac -- "$PWD/computer-use" mcp
@@ -127,7 +153,7 @@ with computer_use.Session("My agent") as mac:
 ## From Blood
 
 ```sh
-blood pkg add github:robzilla1738/blood-computer-use@v0.1.0 --allow-ffi
+blood pkg add github:robzilla1738/blood-computer-use@v0.1.0 --name computer --allow-ffi
 ```
 
 The program itself also needs `ffi: Ffi {}` in its manifest. [examples/blood](examples/blood) is a whole one. `Mac`
@@ -153,6 +179,6 @@ sh build.sh
 
 It needs [Blood](https://blood-lang.org) 0.0.19 and Xcode's command line tools. `e2e/check.py` uses a small app that writes
 down everything it receives, and compares that with what the tools said they did. After each check it makes sure that the
-pointer and the front app are still where they were. Run it where nobody is working, such as a virtual machine.
+pointer and the front app are still where they were. `e2e/opencode.py` has the real opencode do the same. Run them where nobody is working, such as a virtual machine.
 
 MIT licensed.

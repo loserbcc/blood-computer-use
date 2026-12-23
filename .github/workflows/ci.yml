@@ -22,3 +22,7 @@ jobs:
       # The Macs of GitHub let what runs here use other apps.
       - run: sh e2e/build.sh /Applications && e2e/check.py dist/computer-use
       - run: e2e/library.py dist/libcomputer_use.dylib
+      - run: |
+          gh release download v2.6.6 --repo anomalyco/opencode --pattern opencode-darwin-arm64.zip --dir build
+          unzip -q build/opencode-darwin-arm64.zip -d build
+          e2e/opencode.py dist build/opencode
