@@ -1,0 +1,177 @@
+/// A Model Context Protocol server over standard input and output. It speaks the revision without a handshake
+/// (2026-07-28) and those before it, whichever a client begins with.
+namespace computer.cli
+
+priv const MODERN: str = "2026-07-28"
+/// The revisions that begin with `initialize`, the newest first.
+priv const HANDSHAKES: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+/// How many milliseconds a client may keep the list of tools, which never changes while the program runs.
+priv const KEEP: u64 = 3_600_000
+priv const UNSUPPORTED_VERSION: i32 = -32022
+
+pub struct Server {
+    priv session: computer.Session
+    /// Whether the client began with `initialize`.
+    priv is_greeted: bool
+}
+
+pub fn Server.new(mode: computer.Mode) -> Server { Server { session: computer.Session.new("An agent", mode), is_greeted: false } }
+
+/// Answers until the client goes away.
+pub fn serve(mode: computer.Mode) needs { computer.Mac, computer.Person, Input, std.sys.Stdio } fails { std.sys.IoError } {
+    let server = Server.new(mode)
+    loop {
+        let .Some(line) = Input.next()? else { break }
+        if line.trim().is_empty() { continue }
+        if server.answer(line) is .Some(answer) { std.sys.Stdio.write_out(std.bytes.of_str("$answer\n"))? }
+    }
+    server.session.rest()
+}
+
+/// Answers a message. `.None` when it is none that is answered, or was called off.
+pub fn Server.answer(mut s: Server, line: str) -> Option<str> needs { computer.Mac, computer.Person, Input } {
+    let message = try { jsonrpc.parse_message(line)? } catch {
+        problem => return .Some(encoded(.Null, .Error { error: jsonrpc.RpcError.new(problem.code, problem.message.clone()) })),
+    }
+    let .Request { request } = message else { return .None }
+    let outcome: Option<jsonrpc.Outcome> = try { s.outcome(request)? } catch { error => .Some(.Error { error: error.clone() }) }
+    let .Some(found) = outcome else { return .None }
+    .Some(encoded(request.id, found))
+}
+
+priv fn encoded(id: jsonrpc.Id, outcome: jsonrpc.Outcome) -> str {
+    let out = std.bytes.Bytes.new()
+    match outcome {
+        .Result { raw } => if (try jsonrpc.encode_result_raw_into(id, raw, mut out)) is .Err(problem) {
+            jsonrpc.encode_error_into(id, jsonrpc.RpcError.new(jsonrpc.ERR_INTERNAL_ERROR, problem.message.clone()), mut out)
+        },
+        .Error { error } => jsonrpc.encode_error_into(id, error, mut out),
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn wrong(message: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(jsonrpc.ERR_INVALID_PARAMS, message.clone()) }
+
+priv fn text_at(value: std.json.Value, names: [str]) -> Option<str> {
+    let here = value.clone()
+    for name in names {
+        let .Some(next) = here.get_view(name) else { return .None }
+        here = next.to_owned()
+    }
+    here.as_str()
+}
+
+priv fn Server.outcome(mut s: Server, request: jsonrpc.Request) -> Option<jsonrpc.Outcome> needs { computer.Mac, computer.Person, Input } fails { jsonrpc.RpcError } {
+    let params = std.json.Value.parse(request.params.clone() ?? "{}") ?? std.json.Value.Null
+    if request.method == "initialize" { return .Some(s.greet(params)) }
+    let is_modern = s.is_modern(params)?
+    match request.method {
+        "server/discover" => .Some(finished(is_modern, .Some("public")) { mut w => {
+            w.field_array("supportedVersions") { mut w => w.str(MODERN) }
+            about(mut w)
+        } }),
+        "ping" => if is_modern { fail unknown(request.method) } else { .Some(finished(false, .None) { mut w => {} }) },
+        "tools/list" => {
+            let mode = s.session.mode()
+            .Some(finished(is_modern, .Some("private")) { mut w => computer.write_tools(mut w, mode) })
+        }
+        "tools/call" => s.use_tool(request.id, params, is_modern)?,
+        _ => fail unknown(request.method),
+    }
+}
+
+priv fn unknown(method: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(jsonrpc.ERR_METHOD_NOT_FOUND, "There is no method $method.") }
+
+/// Whether a request is of the revision that has no handshake, where each one says which it speaks.
+priv fn Server.is_modern(mut s: Server, params: std.json.Value) -> bool fails { jsonrpc.RpcError } {
+    let version = text_at(params, ["_meta", "io.modelcontextprotocol/protocolVersion"])
+    let .Some(wanted) = version else {
+        if s.is_greeted { return false }
+        fail wrong("Say which protocol version you speak in _meta, or begin with initialize.")
+    }
+    if wanted != MODERN {
+        let data = "{\"supported\":[\"$MODERN\"],\"requested\":${std.json.encode(wanted)}}"
+        fail jsonrpc.RpcError { code: UNSUPPORTED_VERSION, message: "Unsupported protocol version", data: .Some(data) }
+    }
+    if params.get_view("_meta") is .Some(meta) && !(meta.get_view("io.modelcontextprotocol/clientCapabilities") is .Some(_)) {
+        fail wrong("_meta has no io.modelcontextprotocol/clientCapabilities.")
+    }
+    if params.get_view("_meta") is .Some(meta) { s.know(meta.get_view("io.modelcontextprotocol/clientInfo")) }
+    true
+}
+
+/// Has the person see who it is that uses their apps.
+priv fn Server.know(mut s: Server, client: Option<view std.json.Value>) {
+    let .Some(info) = client else { return }
+    let name = text_at(info, ["title"]) ?? text_at(info, ["name"]) ?? ""
+    if !name.trim().is_empty() { s.session.rename(name.trim()) }
+}
+
+priv fn Server.greet(mut s: Server, params: std.json.Value) -> jsonrpc.Outcome {
+    s.is_greeted = true
+    s.know(params.get_view("clientInfo"))
+    let wanted = text_at(params, ["protocolVersion"]) ?? ""
+    let version = HANDSHAKES[0].clone()
+    for known in HANDSHAKES { if known == wanted { version = wanted.clone() } }
+    finished(false, .None) { mut w => {
+        w.field_str("protocolVersion", version)
+        about(mut w)
+        w.field_object("serverInfo") { mut w => itself(mut w) }
+    } }
+}
+
+priv fn about(mut w: std.json.Writer) {
+    w.field_object("capabilities") { mut w => w.field_object("tools") { mut w => {} } }
+    w.field_str("instructions", computer.GUIDE)
+}
+
+priv fn itself(mut w: std.json.Writer) {
+    w.field_str("name", "computer-use")
+    w.field_str("title", "Computer Use")
+    w.field_str("version", VERSION)
+}
+
+/// A result with what `body` writes in it. `scope` is there for one a client may keep, and says who for.
+priv fn finished(is_modern: bool, scope: Option<str>, body: |mut std.json.Writer|) -> jsonrpc.Outcome {
+    let w = std.json.Writer.new()
+    w.object { mut w => {
+        if is_modern {
+            w.field_str("resultType", "complete")
+            if scope is .Some(who) {
+                w.field_u64("ttlMs", KEEP)
+                w.field_str("cacheScope", who)
+            }
+            w.field_object("_meta") { mut w => w.field_object("io.modelcontextprotocol/serverInfo") { mut w => itself(mut w) } }
+        }
+        body(mut w)
+    } }
+    .Result { raw: w.finish() }
+}
+
+priv fn Server.use_tool(mut s: Server, id: jsonrpc.Id, params: std.json.Value, is_modern: bool) -> Option<jsonrpc.Outcome> needs { computer.Mac, computer.Person, Input } fails { jsonrpc.RpcError } {
+    let name = text_at(params, ["name"]) ?? fail wrong("Say which tool with name.")
+    let is_known = for tool in computer.tools(s.session.mode()) { if tool.name == name { break true } } else { false }
+    if !is_known { fail wrong("There is no tool $name.") }
+    let given = if params.get_view("arguments") is .Some(found) { found.to_owned() } else { std.json.Value.Null }
+    Input.start(id)
+    let reply = s.session.call(name, given)
+    if Input.is_called_off() { return .None }
+    .Some(finished(is_modern, .None) { mut w => said(mut w, reply) })
+}
+
+priv fn said(mut w: std.json.Writer, reply: computer.Reply) {
+    w.field_array("content") { mut w => {
+        w.object { mut w => {
+            w.field_str("type", "text")
+            w.field_str("text", reply.text)
+        } }
+        if reply.picture is .Some(picture) {
+            w.object { mut w => {
+                w.field_str("type", "image")
+                w.field_str("data", picture.jpeg)
+                w.field_str("mimeType", "image/jpeg")
+            } }
+        }
+    } }
+    w.field_bool("isError", reply.is_refusal)
+}

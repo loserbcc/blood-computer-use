@@ -1,0 +1,46 @@
+namespace computer
+
+test "a window reads as what a person sees in it" {
+    let window = [
+        control(1, 0, "Window", "Letter", []), control(2, 1, "Group", "", []), control(3, 2, "Button", "Send", [.Press]), control(4, 3, "StaticText", "Send", []),
+        control(5, 2, "StaticText", "To Ann", []), Control { value: .Some("1"), ..control(6, 2, "CheckBox", "Agree", [.Press]) },
+    ]
+    assert whole_of(lines_of(window)) == "- window \"Letter\" [ref=e1]\n  - button \"Send\" [ref=e3]\n  - text [ref=e5]: \"To Ann\"\n  - checkbox \"Agree\" [ref=e6] [on]\n"
+}
+
+test "a row goes by the only words in it" {
+    let window = [control(1, 0, "Row", "", [.Select]), control(2, 1, "Cell", "", []), control(3, 2, "StaticText", "Inbox", []), control(4, 0, "Row", "", [.Select]), control(5, 1, "StaticText", "a", []), control(6, 1, "StaticText", "b", [])]
+    assert whole_of(lines_of(with_row_names(window))) == "- row \"Inbox\" [ref=e1]\n- row [ref=e4]\n  - text [ref=e5]: \"a\"\n  - text [ref=e6]: \"b\"\n"
+}
+
+test "a name finds the control and not the words beside it" {
+    let window = [control(1, 1, "StaticText", "Save", []), control(2, 1, "Button", "Save", [.Press]), control(3, 1, "Button", "Save As…", [.Press])]
+    assert matching(window, .Some("save"), .None) == [1]
+    assert matching(window, .Some("Save As"), .None) == [2]
+    assert matching(window, .Some("as"), .None) == [2]
+    assert matching(window, .None, .Some("button")) == [1, 2]
+    assert matching(window, .Some("save"), .Some("textbox")).is_empty()
+}
+
+test "a thing is pressed where it shows" {
+    let list = Control { place: .Some([0.0, 0.0, 100.0, 50.0]), ..control(1, 0, "ScrollArea", "", []) }
+    let row = Control { place: .Some([0.0, 40.0, 100.0, 20.0]), ..control(2, 1, "Row", "", []) }
+    let below = Control { place: .Some([0.0, 60.0, 100.0, 20.0]), ..control(3, 1, "Row", "", []) }
+    let window: Vec<f64> = [0.0, 0.0, 200.0, 200.0]
+    assert middle([list.clone(), row], 1, window) == .Some((50.0, 45.0))
+    assert middle([list, below], 1, window) == .None
+}
+
+test "refs are read however they are written" {
+    for words in ["e12", "[ref=e12]", " @e12 ", "ref=e12"] { assert read_ref(words)? == 12 }
+    assert (try read_ref("button")).is_err()
+    assert (try read_ref("12")).is_err()
+}
+
+test "a name comes nearest to what people call an app" {
+    let apps: Vec<str> = ["Notes", "Notion", "Google Chrome", "System Settings"]
+    assert nearest(apps, "notes") == .Some(0)
+    assert nearest(apps, "Notion.app") == .Some(1)
+    assert nearest(apps, "chrome") == .Some(2)
+    assert nearest(apps, "Zebra") == .None
+}

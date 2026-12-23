@@ -1,0 +1,24 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-15, macos-26] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env: { GH_TOKEN: "${{ github.token }}" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh .github/install-blood.sh
+      - run: blood pkg fetch && blood check && blood test
+      - run: sh build.sh
+      - run: sh examples/build.sh
+      # The Macs of GitHub let what runs here use other apps.
+      - run: sh e2e/build.sh /Applications && e2e/check.py dist/computer-use
+      - run: e2e/library.py dist/libcomputer_use.dylib

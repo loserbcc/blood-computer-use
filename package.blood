@@ -1,0 +1,16 @@
+/// Lets a program, or an AI agent, see and use the apps on a Mac: in the background, beside the person using it.
+Package {
+    name: "computer"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    deps: [Dep { name: "fuzzy", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["computer_mac_*"]
+        macos: Link {
+            c_sources: ["mac/computer_mac.m", "mac/controls.m", "mac/element.m", "mac/input.m", "mac/looking.m", "mac/scripts.m", "mac/stage.m", "mac/windows.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            frameworks: ["AppKit", "ApplicationServices", "Carbon", "QuartzCore", "ScreenCaptureKit"]
+        }
+    }
+}

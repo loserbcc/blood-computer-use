@@ -1,0 +1,12 @@
+/// The `computer-use` program: the tools of `computer` for a shell, for a script, and for agents over MCP.
+Package {
+    name: "computer.cli"
+    entry: "computer.cli.main"
+    src: "."
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "computer", allow_ffi: true },
+        Dep { name: "jsonrpc", source: .Blood },
+    ]
+    ffi: Ffi {}
+}

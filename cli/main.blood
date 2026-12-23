@@ -1,0 +1,129 @@
+/// `computer-use`: uses the apps on this Mac from a shell, from a script, or from an agent over MCP.
+namespace computer.cli
+
+pub const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+priv struct Work {
+    @cli.Command(default: "ask", value_name: "MODE", help: "read looks and never acts, ask asks before what cannot be taken back, full never asks")
+    mode: str,
+}
+
+@derive(cli.Command)
+priv struct Call {
+    @cli.Command(positional: true, value_name: "TOOL", help: "windows, open, view, act, look or script")
+    tool: str,
+    @cli.Command(positional: true, value_name: "JSON", help: "What the tool is given, as `computer-use tools` tells")
+    given: Option<str>,
+    @cli.Command(default: "ask", value_name: "MODE", help: "read looks and never acts, ask asks before what cannot be taken back, full never asks")
+    mode: str,
+    @cli.Command(value_name: "FILE", help: "Where to write the picture that look takes, a JPEG")
+    picture: Option<str>,
+}
+
+@derive(cli.Command)
+priv enum Command {
+    @cli.Command(help: "Serve the tools to an agent over MCP, on standard input and output")
+    Mcp { work: Work },
+    @cli.Command(help: "Use one tool and print what it says")
+    Call { call: Call },
+    @cli.Command(help: "Use tools as lines of JSON come in, and answer each with a line")
+    Run { work: Work },
+    @cli.Command(help: "Print the tools, what they take and how an agent is told to use them, as JSON")
+    Tools,
+    @cli.Command(help: "Say what macOS lets this program do, and open System Settings for what it does not")
+    Allow,
+}
+
+/// The program was started in a way that means nothing.
+priv struct Misused { message: str }
+
+/// What a client called off is stopped just as when the person presses Stop.
+priv layer Heedful: computer.Mac needs { computer.MacSys, Input } {
+    fn ask(request: str) -> str { provide { computer.Mac.Live } { computer.Mac.ask(request) } }
+    fn is_stopped() -> bool { computer.MacSys.is_stopped() || Input.is_called_off() }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, computer.MacSys, computer.MacInput, Input.Stdin } {
+        cli.run_as<Command>("computer-use", VERSION) { (command: Command) -> u8 => try { done(command)? } catch {
+            computer.Refusal { message } => said_wrong(message, 1),
+            std.sys.IoError { path, .. } => said_wrong("$path could not be read or written.", 1),
+            Misused { message } => said_wrong(message, 2),
+        } }
+    }
+}
+
+priv fn said_wrong(message: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    code
+}
+
+priv fn done(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, computer.MacSys, Input } fails { computer.Refusal, std.sys.IoError, Misused } {
+    match command {
+        .Mcp { work } => {
+            let mode = mode_of(work.mode)?
+            provide { Heedful, computer.Person.Alert } { serve(mode)? }
+            0
+        }
+        .Call { call } => {
+            let mode = mode_of(call.mode)?
+            let given = std.json.Value.parse(call.given.clone() ?? "{}") ?? fail Misused { message: "What the tool is given is not JSON." }
+            provide { computer.Mac.Live, computer.Person.Alert } { call_once(call, mode, given)? }
+        }
+        .Run { work } => {
+            let mode = mode_of(work.mode)?
+            provide { computer.Mac.Live, computer.Person.Alert } { run_lines(mode)? }
+            0
+        }
+        .Tools => {
+            print(computer.tools_json(.Full))?
+            0
+        }
+        .Allow => provide { computer.Mac.Live } { be_allowed()? },
+    }
+}
+
+priv fn mode_of(name: str) -> computer.Mode fails { Misused } {
+    match name {
+        "read" => .Read,
+        "ask" => .Ask,
+        "full" => .Full,
+        _ => fail Misused { message: "There is no mode $name. There are read, ask and full." },
+    }
+}
+
+priv fn print(words: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$words\n"))? }
+
+priv fn call_once(call: Call, mode: computer.Mode, given: std.json.Value) -> u8 needs { computer.Mac, computer.Person, std.sys.Fs, std.sys.Stdio } fails { computer.Refusal, std.sys.IoError, Misused } {
+    if call.tool == "look" && call.picture is .None { fail Misused { message: "Say where to write the picture with --picture." } }
+    let session = computer.Session.new("computer-use", mode)
+    let reply = session.call(call.tool, given)
+    if reply.is_refusal { return said_wrong(reply.text, 1) }
+    if reply.picture is .Some(picture) && call.picture is .Some(path) { std.sys.Fs.write_atomic(path, picture.bytes())? }
+    print(reply.text)?
+    0
+}
+
+/// Answers `{"tool": "view", "given": {…}}` with `{"text": "…", "refused": false}`, line by line.
+priv fn run_lines(mode: computer.Mode) needs { computer.Mac, computer.Person, Input, std.sys.Stdio } fails { std.sys.IoError } {
+    let session = computer.Session.new("computer-use", mode)
+    loop {
+        let .Some(line) = Input.next()? else { break }
+        if line.trim().is_empty() { continue }
+        let call = std.json.Value.parse(line) ?? std.json.Value.Null
+        let given = if call.get_view("given") is .Some(found) { found.to_owned() } else { std.json.Value.Null }
+        print(session.call(text_at(call, ["tool"]) ?? "", given).json())?
+    }
+    session.rest()
+}
+
+priv fn be_allowed() -> u8 needs { computer.Mac, std.sys.Stdio } fails { computer.Refusal, std.sys.IoError } {
+    let now = computer.allowed()?
+    print("${now.host} ${if now.act { "may" } else { "may not yet" }} use other apps, and ${if now.see { "may" } else { "may not yet" }} take pictures of them.")?
+    if now.act && now.see { return 0 }
+    // One page of System Settings at a time.
+    computer.ask_to_be_allowed(if now.act { .See } else { .Act })?
+    print("Turn ${now.host} on in System Settings, which is open now, then run this again.")?
+    1
+}

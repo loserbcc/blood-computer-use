@@ -1,0 +1,514 @@
+/// Works in one window: finds what a step is about, and presses, types and waits there.
+namespace computer
+
+/// How many seconds something gets to be there.
+priv const PATIENCE: f64 = 4.0
+/// How many seconds go by between two looks at something that is waited for.
+priv const GLANCE: f64 = 0.1
+/// How often the pointer is reported while something is dragged.
+priv const DRAG_STEPS: u64 = 24
+/// More screens than any window has, to get to its end.
+priv const FAR: f64 = 60.0
+
+priv struct Window {
+    id: u32
+    app: str
+    /// The windows there were when the call began.
+    beside: Vec<u32>
+}
+
+/// Where a step happens: something in the window, or a bare place.
+priv enum Target {
+    Thing { control: Control, middle: Option<(f64, f64)> }
+    Place { x: f64, y: f64 }
+}
+
+/// It is not there now, and may be soon.
+priv struct NotYet { message: str }
+
+priv fn name_of(target: Target) -> str {
+    match target {
+        .Thing { control, .. } => called(control),
+        .Place { x, y } => "the place ${std.text.fmt_f64_fixed(x, 0)}, ${std.text.fmt_f64_fixed(y, 0)}",
+    }
+}
+
+priv fn place_of(target: Target) -> (f64, f64) fails { Refusal } {
+    match target {
+        .Thing { middle, .. } => middle ?? fail refused("${name_of(target)} is out of view, or covered by the edge of the window. Scroll to it first."),
+        .Place { x, y } => (x, y),
+    }
+}
+
+priv fn has_target(given: std.json.Value) -> bool { has(given, "ref") || has(given, "at") || has(given, "name") || has(given, "role") }
+
+priv fn read(window: Window, whole: bool) -> View needs { Mac } fails { Refusal } { view_in(window, .None, whole)? }
+
+/// What is in a window, or in one thing `within` it.
+priv fn view_in(window: Window, within: Option<u64>, whole: bool) -> View needs { Mac } fails { Refusal } {
+    let view = answered<View>(.View { window: window.id, within, whole })?
+    view.controls = with_row_names(view.controls)
+    view
+}
+
+priv fn settle(window: Window) needs { Mac } fails { Refusal } {
+    told(.Settle { window: window.id })?
+    heed_stop()?
+}
+
+priv fn perform(control: Control, deed: Deed) -> bool needs { Mac } fails { Refusal } { answered<bool>(.Perform { thing: control.id, deed })? }
+
+priv fn strike_all(window: Window, strokes: Vec<Stroke>, real: bool) needs { Mac } fails { Refusal } {
+    told(.Strike { window: .Some(window.id), strokes: strokes.clone(), real })?
+}
+
+/// Finds what a step is about, and brings it into view if it is not. What is not there yet is waited for.
+priv fn target(window: Window, given: std.json.Value) -> Target needs { Mac } fails { Refusal } {
+    if numbers_in(given, "at", 2) is .Some(at) { return .Place { x: at[0], y: at[1] } }
+    if !has_target(given) || has(given, "at") { fail refused("Say what it is about: a ref, or a role and name, or at with two numbers.") }
+    let start = now()?
+    loop {
+        try { return sought(window, given)? } catch {
+            NotYet { message } => { if now()? - start > PATIENCE { fail refused(message.clone()) } }
+            _ => ?,
+        }
+        pause(GLANCE)?
+    }
+}
+
+priv fn at_ref(controls: [Control], thing: u64) -> Option<u64> {
+    for n in 0..controls.len { if controls[n].id == thing { return .Some(n) } }
+    .None
+}
+
+/// Where in what a window shows the thing is that a step names.
+priv fn pick(controls: [Control], given: std.json.Value) -> u64 fails { Refusal, NotYet } {
+    if text_in(given, ["ref"]) is .Some(name) {
+        return at_ref(controls, read_ref(name)?) ?? fail refused("$name is not in the window any more. Look at it again.")
+    }
+    let (start, end): (u64, u64) = if text_in(given, ["within"]) is .Some(name) {
+        let around = at_ref(controls, read_ref(name)?) ?? fail refused("$name is not in the window any more. Look at it again.")
+        (around + 1, around + 1 + count_inside(controls, around + 1, controls[around].depth))
+    } else { (0, controls.len) }
+    let inside = controls[start..end]
+    let found = matching(inside, text_in(given, ["name"]), text_in(given, ["role"]))
+    let wanted = text_in(given, ["name", "role"]) ?? ""
+    if found.is_empty() { fail NotYet { message: "Nothing in the window is called “$wanted”. view shows what there is." } }
+    if number_in(given, "nth") is .Some(_) {
+        let nth = count_in(given, "nth", 1, 1_000_000, 1)
+        if nth > found.len() { fail refused("There are only ${found.len()} of “$wanted”.") }
+        return start + found[nth - 1]
+    }
+    if found.len() > 1 {
+        let some = [line_of(inside[found[n]]) for n in 0..std.num.min(found.len(), 8)]
+        fail refused("${found.len()} things are called “$wanted”: ${std.text.join(some, "; ")}. Name one by its ref, or with nth.")
+    }
+    start + found[0]
+}
+
+priv fn sought(window: Window, given: std.json.Value) -> Target needs { Mac } fails { Refusal, NotYet } {
+    let view = read(window, true)?
+    let n = pick(view.controls, given)?
+    let control = view.controls[n].clone()
+    let place = middle(view.controls, n, view.place)
+    if (place is .None || control.hidden) && perform(control, .Reveal)? {
+        settle(window)?
+        let view = read(window, true)?
+        place = if at_ref(view.controls, control.id) is .Some(n) { middle(view.controls, n, view.place) } else { .None }
+    }
+    .Thing { control, middle: place }
+}
+
+/// Does one step, and says what came of it in a few words.
+priv fn act(s: Session, window: Window, given: std.json.Value) -> str needs { Mac, Person } fails { Refusal } {
+    heed_stop()?
+    let what = std.text.lower(text_in(given, ["do", "action"]) ?? "").replace("-", "_").replace(" ", "_")
+    let front = is_set(given, "front")
+    if front && what != "wait" && what != "window" && what != "menu" {
+        allow(s, false, "")?
+        told(.Raise { window: window.id })?
+    }
+    match what {
+        "click" | "tap" => click(s, window, given, count_in(given, "count", 1, 3, 1).to_u32(), front)?,
+        "double_click" | "doubleclick" => click(s, window, given, 2, front)?,
+        "right_click" | "rightclick" => right_click(s, window, given, front)?,
+        "hover" => hover(s, window, given, front)?,
+        "type" | "fill" | "write" => write(s, window, given, front)?,
+        "choose" | "select" => choose(s, window, given)?,
+        "menu" => take_menu(s, window, given)?,
+        "press" | "key" => strike(s, window, given, front)?,
+        "scroll" => scroll(s, window, given, front)?,
+        "drag" => drag(s, window, given, front)?,
+        "expand" => adjust(s, window, given, .Expand, "expanded")?,
+        "collapse" => adjust(s, window, given, .Collapse, "collapsed")?,
+        "increment" => adjust(s, window, given, .Increment, "incremented")?,
+        "decrement" => adjust(s, window, given, .Decrement, "decremented")?,
+        "wait" => wait(window, given)?,
+        "window" => arrange(s, window, given)?,
+        _ => fail refused("There is no step “$what”. There are click, double_click, right_click, hover, type, choose, menu, press, scroll, drag, expand, collapse, increment, decrement, wait and window."),
+    }
+}
+
+/// Presses a button of the pointer somewhere, `count` times.
+priv fn point(window: Window, place: (f64, f64), kinds: (MoveKind, MoveKind), count: u32, mods: Vec<Mod>, real: bool) needs { Mac } fails { Refusal } {
+    let (x, y) = place
+    let moves: Vec<Move> = [Move { kind: .Hover, x, y, clicks: 0, mods: mods.clone() }]
+    for n in 1..=count {
+        moves.push(Move { kind: kinds.0, x, y, clicks: n, mods: mods.clone() })
+        moves.push(Move { kind: kinds.1, x, y, clicks: n, mods: mods.clone() })
+    }
+    told(.Point { window: .Some(window.id), moves, real })?
+}
+
+priv fn hover(s: Session, window: Window, given: std.json.Value, front: bool) -> str needs { Mac, Person } fails { Refusal } {
+    allow(s, false, "")?
+    let target = target(window, given)?
+    let (x, y) = place_of(target)?
+    told(.Point { window: .Some(window.id), moves: [Move { kind: .Hover, x, y, clicks: 0, mods: [] }], real: front })?
+    settle(window)?
+    "over ${name_of(target)}"
+}
+
+priv fn click(s: Session, window: Window, given: std.json.Value, count: u32, front: bool) -> str needs { Mac, Person } fails { Refusal } {
+    let target = target(window, given)?
+    let name = name_of(target)
+    let mods: Vec<Mod> = []
+    for held in texts_in(given, "mods") { mods.push(Mod.read(held) ?? fail refused("There is no modifier $held. There are cmd, shift, option and ctrl.")) }
+    let .Thing { control, .. } = target else {
+        // Nothing says what is there.
+        allow(s, false, "")?
+        point(window, place_of(target)?, (.Down, .Up), count, mods, front)?
+        settle(window)?
+        return "clicked $name"
+    }
+    if control.disabled { fail refused("$name is dimmed, so it cannot be pressed now.") }
+    allow(s, is_final(control), "Click $name in ${window.app}")?
+    let deed: Option<Deed> = if !mods.is_empty() || front { .None }
+        else if count == 1 && control.can.contains(.Press) { .Some(.Press) }
+        else if count == 1 && control.can.contains(.Select) && !control.can.contains(.Type) { .Some(.Select) }
+        else if count == 2 && control.can.contains(.Open) { .Some(.Open) }
+        else { .None }
+    if deed is .Some(wanted) && perform(control, wanted)? {
+        let menu = if control.role == "PopUpButton" || control.role == "MenuButton" { unfolded(control)? } else { [] }
+        settle(window)?
+        return if menu.is_empty() { "clicked $name${difference(window, control)}" } else { "opened $name, with ${choices(menu)}. Use choose to take one, or press Escape." }
+    }
+    point(window, place_of(target)?, (.Down, .Up), count, mods, front)?
+    settle(window)?
+    "clicked $name${difference(window, control)}"
+}
+
+/// What a press did to the thing itself.
+priv fn difference(window: Window, before: Control) -> str needs { Mac } {
+    // It may be gone, which is no fault of the step.
+    let .Ok(view) = try read(window, true) else { return "" }
+    let .Some(n) = at_ref(view.controls, before.id) else { return "" }
+    let after = view.controls[n]
+    if is_ticked(before) && before.value != after.value { return if is_on(after) { ", now on" } else { ", now off" } }
+    if after.open is .Some(is_open) && before.open != after.open { return if is_open { ", now open" } else { ", now closed" } }
+    if after.selected && !before.selected { ", now selected" } else { "" }
+}
+
+/// The items of the menu a control has open.
+priv fn unfolded(control: Control) -> Vec<Control> needs { Mac } fails { Refusal } {
+    let menu = asked<Vec<Control>>(.Unfolded { thing: control.id })? ?? []
+    [item.clone() for item in menu if item.role != "Menu" && item.name is .Some(_)]
+}
+
+priv fn right_click(s: Session, window: Window, given: std.json.Value, front: bool) -> str needs { Mac, Person } fails { Refusal } {
+    let target = target(window, given)?
+    allow(s, false, "")?
+    let name = name_of(target)
+    if target is .Thing { control, .. } && !front && perform(control, .Menu)? {
+        let menu = unfolded(control)?
+        if !menu.is_empty() { return "opened the menu of $name, with ${choices(menu)}. Click one by its ref, or press Escape." }
+    }
+    point(window, place_of(target)?, (.RightDown, .RightUp), 1, [], front)?
+    settle(window)?
+    "clicked $name with the other button"
+}
+
+priv fn write(s: Session, window: Window, given: std.json.Value, front: bool) -> str needs { Mac, Person } fails { Refusal } {
+    let text = text_in(given, ["text", "value"]) ?? fail refused("Give the text to type.")
+    let place: Where = match text_in(given, ["where"]) ?? "" { "append" => .Append, "prepend" => .Prepend, _ => .Replace }
+    let submits = is_set(given, "submit")
+    let said = if has_target(given) { write_into(s, window, target(window, given)?, text, place, submits, front)? } else {
+        let is_final = submits && does_send(read(window, false)?)
+        allow(s, is_final, "Type “${short(text)}” in ${window.app} and press Return")?
+        told(.Focus { window: window.id, thing: .None })?
+        told(.Enter { window: .Some(window.id), text: text.clone(), real: front })?
+        settle(window)?
+        "typed ${char_count(text)} characters where the keyboard is"
+    }
+    if submits {
+        strike_all(window, [Stroke.read("Enter")?], front)?
+        settle(window)?
+        said.push(" and pressed Return")
+    }
+    said
+}
+
+priv fn write_into(s: Session, window: Window, target: Target, text: str, place: Where, submits: bool, front: bool) -> str needs { Mac, Person } fails { Refusal } {
+    let name = name_of(target)
+    let .Thing { control, .. } = target else {
+        allow(s, false, "")?
+        point(window, place_of(target)?, (.Down, .Up), 1, [], front)?
+        if place == .Append { strike_all(window, [Stroke.read("cmd+down")?], front)? }
+        if place == .Prepend { strike_all(window, [Stroke.read("cmd+up")?], front)? }
+        told(.Enter { window: .Some(window.id), text: text.clone(), real: front })?
+        settle(window)?
+        return "typed into $name"
+    }
+    if control.disabled { fail refused("$name is dimmed, so nothing can be typed there now.") }
+    let what = if control.secret { "a password" } else { "“${short(text)}”" }
+    let then = if submits { " and press Return" } else { "" }
+    allow(s, control.secret || submits && is_final_return(control), "Type $what into $name in ${window.app}$then")?
+    if !front && (control.can.contains(.Type) || control.can.contains(.Set)) {
+        // What will not be written into can still be typed into.
+        if !answered<bool>(.Write { thing: control.id, text: text.clone(), place })? { told(.Enter { window: .Some(window.id), text: text.clone(), real: false })? }
+    } else {
+        point(window, place_of(target)?, (.Down, .Up), 1, [], front)?
+        let to = match place { .Replace => "cmd+a", .Append => "cmd+down", .Prepend => "cmd+up" }
+        strike_all(window, [Stroke.read(to)?], front)?
+        told(.Enter { window: .Some(window.id), text: text.clone(), real: front })?
+    }
+    settle(window)?
+    "typed into $name${if control.secret { "" } else { doubt(control, text) }}"
+}
+
+/// Says so when a field does not have what was typed.
+priv fn doubt(control: Control, text: str) -> str needs { Mac } {
+    let .Ok(.Some(now)) = try asked<str>(.Words { thing: control.id }) else { return "" }
+    if one_line(now).contains(one_line(text)) { "" } else { ", though it now reads “${short(now)}”" }
+}
+
+/// Whether Return would send something, or press a button that does.
+priv fn does_send(view: View) -> bool {
+    let button = view.default_button.clone() ?? ""
+    for n in 0..view.controls.len() {
+        // The innermost is what has the keyboard.
+        let control = view.controls[view.controls.len() - 1 - n]
+        if control.focused { return control.role != "TextArea" && commits(button) || is_final_return(control) }
+    }
+    commits(button)
+}
+
+priv fn choose(s: Session, window: Window, given: std.json.Value) -> str needs { Mac, Person } fails { Refusal } {
+    let one = texts_in(given, "choice")
+    let wanted = if one.is_empty() { text_in(given, ["text"]) ?? fail refused("Say which choice, by its words.") } else { one[0].clone() }
+    let target = target(window, given)?
+    let name = name_of(target)
+    let .Thing { control, .. } = target else { fail refused("Name what to choose in by its ref, or a role and name.") }
+    allow(s, false, "")?
+    match control.role {
+        "ComboBox" => told(.Write { thing: control.id, text: wanted.clone(), place: .Replace })?,
+        "PopUpButton" | "MenuButton" => choose_in_menu(s, window, control, wanted)?,
+        _ => choose_in_list(s, window, control, wanted)?,
+    }
+    settle(window)?
+    "chose “$wanted” in $name"
+}
+
+priv fn choose_in_menu(s: Session, window: Window, control: Control, wanted: str) needs { Mac, Person } fails { Refusal } {
+    if !perform(control, .Press)? { fail refused("${called(control)} did not open.") }
+    // A menu left open would stay over everything.
+    errdefer { let _ = try strike_all(window, [Stroke { code: 53, types: std.text.from_scalar(0x1B), mods: [] }], false) }
+    let menu = unfolded(control)?
+    let found = matching(menu, .Some(wanted.clone()), .None)
+    if found.is_empty() { fail refused("${called(control)} has no “$wanted”. It has ${choices(menu)}.") }
+    let item = menu[found[0]]
+    if item.disabled { fail refused("“$wanted” is dimmed.") }
+    allow(s, is_final(item), "Choose ${called(item)} in ${window.app}")?
+    if !perform(item, .Press)? { fail refused("“$wanted” could not be chosen.") }
+}
+
+priv fn choose_in_list(s: Session, window: Window, control: Control, wanted: str) needs { Mac, Person } fails { Refusal } {
+    let name = called(control)
+    let view = view_in(window, .Some(control.id), true)?
+    let controls = view.controls
+    let start: u64 = if controls.is_empty() { 0 } else { 1 }
+    let found = matching(controls[start..controls.len()], .Some(wanted.clone()), .None)
+    if found.is_empty() { fail refused("$name has no “$wanted”.") }
+    // In a list the row is what is chosen, and not the words in it.
+    let at = start + found[0]
+    let depth = controls[at].depth + 1
+    loop {
+        let one = controls[at]
+        if one.depth < depth {
+            depth = one.depth
+            if one.can.contains(.Press) || one.can.contains(.Select) { break }
+        }
+        if at == start { fail refused("“$wanted” in $name cannot be chosen. Click it instead.") }
+        at -= 1
+    }
+    let chosen = controls[at]
+    allow(s, is_final(chosen), "Choose ${called(chosen)} in ${window.app}")?
+    if !perform(chosen, if chosen.can.contains(.Press) { .Press } else { .Select })? { fail refused("“$wanted” did not let itself be chosen. Click it instead.") }
+}
+
+/// Takes a menu item by the way to it, without opening the menus.
+priv fn take_menu(s: Session, window: Window, given: std.json.Value) -> str needs { Mac, Person } fails { Refusal } {
+    let path = text_in(given, ["path", "name"]) ?? fail refused("Give the path, such as File > Save As….")
+    let names = [name.trim() for name in path.replace("→", ">").replace("▸", ">").split(">") if !name.trim().is_empty()]
+    if names.is_empty() { fail refused("Give the path, such as File > Save As….") }
+    if names.len() == 1 { fail refused("Say which item of ${names[0]}. view with menu lists them.") }
+    allow(s, false, "")?
+    told(.Focus { window: window.id, thing: .None })?
+    let menu = asked<Vec<Control>>(.Menus { window: window.id, named: .Some(names[0].clone()) })? ?? []
+    let start: u64 = if menu.is_empty() { 0 } else { 1 }
+    let end = menu.len()
+    let at: u64 = 0
+    for name in names[1..names.len()] {
+        // Only those of this menu, and not of the menus in it.
+        let depth: u32 = 4_294_967_295
+        for item in menu[start..end] { if item.role == "MenuItem" { depth = std.num.min(depth, item.depth) } }
+        let level = [n for n in start..end if menu[n].role == "MenuItem" && menu[n].depth == depth]
+        let items = [menu[n].clone() for n in level]
+        let found = matching(items, .Some(name.clone()), .None)
+        if found.is_empty() { fail refused("There is no “$name” there. There are ${choices(items)}.") }
+        at = level[found[0]]
+        start = at + 1
+        end = start + count_inside(menu, start, depth)
+    }
+    let item = menu[at]
+    if item.disabled { fail refused("“$path” is dimmed, so it cannot be taken now.") }
+    allow(s, is_final(item), "Choose “$path” in ${window.app}")?
+    if !perform(item, .Press)? { fail refused("“$path” did not let itself be taken.") }
+    settle(window)?
+    "chose $path"
+}
+
+priv fn strike(s: Session, window: Window, given: std.json.Value, front: bool) -> str needs { Mac, Person } fails { Refusal } {
+    let keys = text_in(given, ["key", "keys", "text"]) ?? fail refused("Name the key, such as Enter or cmd+s.")
+    let stroke = Stroke.read(keys)?
+    allow(s, false, "")?
+    let thing: Option<u64> = if has_target(given) && target(window, given)? is .Thing { control, .. } { .Some(control.id) } else { .None }
+    if !front || thing is .Some(_) { told(.Focus { window: window.id, thing })? }
+    let sends = is_final_stroke(stroke, window.app)
+    if stroke.mods.is_empty() && (stroke.code == RETURN || stroke.code == SPACE) {
+        let view = read(window, false)?
+        sends = if stroke.code == RETURN { does_send(view) } else { for control in view.controls { if control.focused && is_final(control) { break true } } else { false } }
+    }
+    let times = count_in(given, "times", 1, 200, 1)
+    allow(s, sends, "Press $keys in ${window.app}")?
+    strike_all(window, [stroke.clone() for _ in 0..times], front)?
+    settle(window)?
+    if times > 1 { "pressed $keys $times times" } else { "pressed $keys" }
+}
+
+priv fn scroll(s: Session, window: Window, given: std.json.Value, front: bool) -> str needs { Mac, Person } fails { Refusal } {
+    allow(s, false, "")?
+    let amount = number_in(given, "amount") ?? 0.8
+    let (across, down): (f64, f64) = match text_in(given, ["direction"]) ?? "down" { "up" => (0.0, -amount), "left" => (-amount, 0.0), "right" => (amount, 0.0), _ => (0.0, amount) }
+    let end: Option<End> = match text_in(given, ["to"]) ?? "" { "top" => .Some(.Top), "bottom" => .Some(.Bottom), _ => .None }
+    let target: Option<Target> = if has_target(given) { .Some(target(window, given)?) } else { .None }
+    let thing: Option<u64> = if target is .Some(.Thing { control, .. }) { .Some(control.id) } else { .None }
+    if !front && !(target is .Some(.Place { .. })) && asked<Slid>(.Slide { window: window.id, thing, across, down, end })? is .Some(slid) {
+        settle(window)?
+        if !slid.moved { return "did not move: it is at the end already" }
+        return "scrolled; ${std.text.fmt_f64_fixed(slid.above, 1)} screens before, ${std.text.fmt_f64_fixed(slid.below, 1)} after"
+    }
+    let place = read(window, false)?.place.clone()
+    let (x, y) = if target is .Some(found) { place_of(found)? } else { (place[2] / 2.0, place[3] / 2.0) }
+    let screens = match end { .Some(.Top) => -FAR, .Some(.Bottom) => FAR, .None => down }
+    told(.Scroll { window: .Some(window.id), x, y, across: if end is .None { across * place[2] } else { 0.0 }, down: screens * place[3], real: front })?
+    settle(window)?
+    "turned the wheel there"
+}
+
+priv fn drag(s: Session, window: Window, given: std.json.Value, front: bool) -> str needs { Mac, Person } fails { Refusal } {
+    allow(s, false, "")?
+    let from = target(window, given)?
+    let (ax, ay) = place_of(from)?
+    let .Some(given_to) = given_in(given, "to") else { fail refused("Say where to with to: {\"ref\": …} or {\"at\": [x, y]}.") }
+    let to = given_to.to_owned()
+    // A bare ref is as clear.
+    if to.as_str() is .Some(name) { to = std.json.Value.parse("{\"ref\": ${std.json.encode(name)}}") ?? to.clone() }
+    let other = if text_in(to, ["window"]) is .Some(name) { window_named(name)? } else { window.clone() }
+    let (bx, by) = place_of(target(other, to)?)?
+    let on: Option<u32> = .Some(window.id)
+    if other.id != window.id {
+        // From one window to another only the person's own pointer goes, over the whole screen.
+        told(.Raise { window: other.id })?
+        told(.Raise { window: window.id })?
+        let here = read(window, false)?.place.clone()
+        let there = read(other, false)?.place.clone()
+        ax += here[0]
+        ay += here[1]
+        bx += there[0]
+        by += there[1]
+        on = .None
+    }
+    let moves: Vec<Move> = [Move { kind: .Hover, x: ax, y: ay, clicks: 0, mods: [] }, Move { kind: .Down, x: ax, y: ay, clicks: 1, mods: [] }]
+    for n in 1..=DRAG_STEPS {
+        let share = n.to_f64() / DRAG_STEPS.to_f64()
+        moves.push(Move { kind: .Drag, x: ax + (bx - ax) * share, y: ay + (by - ay) * share, clicks: 1, mods: [] })
+    }
+    moves.push(Move { kind: .Up, x: bx, y: by, clicks: 1, mods: [] })
+    told(.Point { window: on, moves, real: front })?
+    settle(window)?
+    "dragged ${name_of(from)} there"
+}
+
+priv fn adjust(s: Session, window: Window, given: std.json.Value, deed: Deed, done: str) -> str needs { Mac, Person } fails { Refusal } {
+    allow(s, false, "")?
+    let target = target(window, given)?
+    let .Thing { control, .. } = target else { fail refused("Name it by its ref, or a role and name.") }
+    for _ in 0..count_in(given, "times", 1, 200, 1) { if !perform(control, deed)? { fail refused("${called(control)} cannot do that.") } }
+    settle(window)?
+    "$done ${called(control)}"
+}
+
+priv fn wait(window: Window, given: std.json.Value) -> str needs { Mac } fails { Refusal } {
+    let patience = std.num.clamp(number_in(given, "seconds") ?? 15.0, 0.1, 600.0)
+    let start = now()?
+    if !has(given, "text") && !has(given, "gone") && !has_target(given) {
+        while now()? - start < patience { pause(std.num.min(GLANCE, patience))? }
+        return "waited ${std.text.fmt_f64_fixed(patience, 1)} seconds"
+    }
+    loop {
+        if has_come(read(window, true)?.controls, given) { return "waited ${std.text.fmt_f64_fixed(now()? - start, 1)} seconds for it" }
+        if now()? - start > patience { fail refused("It did not come about in ${std.text.fmt_f64_fixed(patience, 1)} seconds.") }
+        pause(GLANCE)?
+    }
+}
+
+/// Whether what is waited for is so.
+priv fn has_come(controls: [Control], given: std.json.Value) -> bool {
+    if text_in(given, ["text"]) is .Some(wanted) && !says(controls, wanted) { return false }
+    if text_in(given, ["gone"]) is .Some(unwanted) && says(controls, unwanted) { return false }
+    if text_in(given, ["ref"]) is .Some(name) {
+        let thing: Option<u64> = try read_ref(name)
+        return thing is .Some(number) && at_ref(controls, number) is .Some(_)
+    }
+    !has_target(given) || !matching(controls, text_in(given, ["name"]), text_in(given, ["role"])).is_empty()
+}
+
+priv fn says(controls: [Control], words: str) -> bool {
+    let wanted = std.text.lower(words)
+    for control in controls {
+        if std.text.lower(control.name.clone() ?? "").contains(wanted) || std.text.lower(control.value.clone() ?? "").contains(wanted) { return true }
+    }
+    false
+}
+
+priv fn arrange(s: Session, window: Window, given: std.json.Value) -> str needs { Mac, Person } fails { Refusal } {
+    allow(s, false, "")?
+    let op = text_in(given, ["op"]) ?? ""
+    let how: Arrangement = match op {
+        "raise" | "front" => { told(.Raise { window: window.id })?; return "brought it to the front" }
+        "move" => .Move,
+        "resize" => .Resize,
+        "minimize" => .Minimize,
+        "restore" => .Restore,
+        "zoom" => .Zoom,
+        "full_screen" => .FullScreen,
+        "close" => .Close,
+        _ => fail refused("Say what with op: raise, move, resize, minimize, restore, zoom, full_screen or close."),
+    }
+    told(.Arrange { window: window.id, how, at: numbers_in(given, "at", 2), size: numbers_in(given, "size", 2) })?
+    // The window may be gone, which is what was asked for.
+    let _ = try told(.Settle { window: window.id })
+    heed_stop()?
+    "window: $op"
+}

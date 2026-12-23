@@ -1,0 +1,171 @@
+/// The tools against a Mac that is only pretended, which writes down what it is asked.
+namespace computer
+
+priv struct Pretended { asked: Vec<str>, time: f64, is_stopped: bool, is_ticked: bool }
+
+/// What a test sees and changes of the pretended Mac.
+priv service Record {
+    fn asked() -> Vec<str>
+    fn press_stop()
+}
+
+/// A Mac with one window: a letter with a field, a button that sends, a checkbox and a pop-up.
+priv layer Letter: Mac, Record {
+    let state: std.sync.Shared<std.sync.Mutex<Pretended>> = std.sync.Shared.new_mutex(Pretended { asked: [], time: 0.0, is_stopped: false, is_ticked: false })
+    fn ask(request: str) -> str { state.with_mutex { mut mac => answer(mut mac, request) } }
+    fn is_stopped() -> bool { state.with_mutex { mut mac => mac.is_stopped } }
+    fn asked() -> Vec<str> { state.with_mutex { mut mac => mac.asked.clone() } }
+    fn press_stop() { state.with_mutex { mut mac => { mac.is_stopped = true } } }
+}
+
+priv fn answer(mut mac: Pretended, request: str) -> str {
+    let ask = std.json.Value.parse(request) ?? std.json.Value.Null
+    let what = text_in(ask, ["do"]) ?? ""
+    if what != "pause" { mac.asked.push(request.clone()) }
+    let ticked = if mac.is_ticked { "1" } else { "0" }
+    let value = match what {
+        "allowed" => "{\"act\":true,\"see\":true,\"host\":\"Test\"}",
+        "windows" => "[{\"id\":7,\"app\":\"Mail\",\"title\":\"Letter\",\"place\":[10,20,400,300],\"state\":\"front\"},{\"id\":8,\"app\":\"Notes\",\"title\":\"Mail to write\",\"place\":[0,0,100,100],\"state\":\"hidden\"}]",
+        "apps" => "[{\"name\":\"Mail\",\"path\":\"/Mail.app\",\"running\":true}]",
+        "view" => "{\"app\":\"Mail\",\"title\":\"Letter\",\"place\":[10,20,400,300],\"part\":false,\"controls\":[{\"id\":1,\"depth\":0,\"role\":\"Window\",\"name\":\"Letter\"},{\"id\":2,\"depth\":1,\"role\":\"TextField\",\"name\":\"To\",\"can\":[\"type\"],\"place\":[10,10,100,20]},{\"id\":3,\"depth\":1,\"role\":\"Button\",\"name\":\"Send\",\"can\":[\"press\"],\"place\":[10,40,60,20]},{\"id\":4,\"depth\":1,\"role\":\"CheckBox\",\"name\":\"Copy\",\"value\":\"$ticked\",\"can\":[\"press\"],\"place\":[10,70,60,20]},{\"id\":5,\"depth\":1,\"role\":\"PopUpButton\",\"name\":\"From\",\"can\":[\"press\"],\"place\":[10,100,60,20]},{\"id\":6,\"depth\":1,\"role\":\"Button\",\"name\":\"Attach\",\"disabled\":true,\"place\":[10,130,60,20]}]}",
+        "unfolded" => "[{\"id\":20,\"depth\":0,\"role\":\"Menu\"},{\"id\":21,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Home\",\"can\":[\"press\"]},{\"id\":22,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Work\",\"can\":[\"press\"]}]",
+        "menus" => "[{\"id\":30,\"depth\":0,\"role\":\"MenuBarItem\",\"name\":\"File\"},{\"id\":31,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Export…\",\"can\":[\"press\"]},{\"id\":32,\"depth\":2,\"role\":\"MenuItem\",\"name\":\"PNG\",\"can\":[\"press\"]},{\"id\":33,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Close\",\"disabled\":true}]",
+        "words" => "\"ann@example.com\"",
+        "write" => "true",
+        "run" => "1",
+        "ran" => "{\"status\":0,\"said\":\"done\",\"wrong\":\"\"}",
+        "look" => "{\"jpeg\":\"AAAA\",\"width\":400,\"height\":300}",
+        "pause" => { mac.time += 0.5; "${mac.time}" }
+        "perform" => {
+            if number_in(ask, "thing") == .Some(4.0) { mac.is_ticked = !mac.is_ticked }
+            "true"
+        }
+        _ => "null",
+    }
+    "{\"value\":$value}"
+}
+
+/// Somebody who always gives the same answer.
+priv layer Says(consent: Consent): Person { fn agrees(_title: str, _words: str) -> Consent fails { Refusal } { consent } }
+
+priv fn given(words: str) -> std.json.Value { std.json.Value.parse(words) ?? std.json.Value.Null }
+
+priv fn did(what: str) -> u64 needs { Record } {
+    let count: u64 = 0
+    for ask in Record.asked() { if ask.contains("\"do\":\"$what\"") { count += 1 } }
+    count
+}
+
+test "a window is shown, and afterwards only what changed in it" {
+    provide { Letter, Says(.No) } {
+        let s = Session.new("Test", .Ask)
+        let first = s.call("view", given(r#"{"window": "mail"}"#))
+        assert !first.is_refusal
+        assert first.text.contains("Window w7 of Mail: Letter (400×300)")
+        assert first.text.contains("- textbox \"To\" [ref=e2]")
+        let then = s.call("act", given(r#"{"steps": [{"do": "click", "name": "Copy"}]}"#))
+        assert then.text.contains("1. clicked “Copy”, now on")
+        assert then.text.contains("+   - checkbox \"Copy\" [ref=e4] [on]")
+        assert !then.text.contains("textbox")
+    }
+}
+
+test "steps stop at the first that is not done" {
+    provide { Letter, Says(.No) } {
+        let s = Session.new("Test", .Ask)
+        let reply = s.call("act", given(r#"{"window": "w7", "steps": [{"do": "type", "ref": "e2", "text": "ann@example.com"}, {"do": "click", "name": "Send"}, {"do": "click", "name": "Copy"}]}"#))
+        assert reply.text.contains("1. typed into “To”\n")
+        assert reply.text.contains("2. not done: The person said no to this: Click “Send” in Mail.")
+        assert reply.text.contains("The 1 after it were not tried.")
+        assert did("perform") == 0
+    }
+}
+
+test "with full access nobody is asked" {
+    provide { Letter, Says(.No) } {
+        let s = Session.new("Test", .Full)
+        assert s.call("act", given(r#"{"window": "w7", "steps": [{"do": "click", "name": "Send"}]}"#)).text.contains("1. clicked “Send”")
+        assert did("perform") == 1
+    }
+}
+
+test "looking changes nothing" {
+    provide { Letter, Says(.Yes) } {
+        let s = Session.new("Test", .Read)
+        assert s.call("act", given(r#"{"window": "w7", "steps": [{"do": "click", "name": "Copy"}]}"#)).is_refusal
+        assert s.call("open", given(r#"{"app": "Mail"}"#)).is_refusal
+        assert s.call("script", given(r#"{"code": "tell application \"Mail\" to quit"}"#)).is_refusal
+        assert s.call("script", given(r#"{"code": "tell application \"Mail\" to count windows"}"#)).text.contains("done")
+        assert did("perform") + did("open") == 0
+        for tool in tools(.Read) { assert tool.name != "act" && tool.name != "open" }
+    }
+}
+
+test "a stop ends the steps and what comes after them" {
+    provide { Letter, Says(.Yes) } {
+        let s = Session.new("Test", .Full)
+        assert !s.call("view", given(r#"{"window": "w7"}"#)).is_refusal
+        Record.press_stop()
+        let reply = s.call("act", given(r#"{"steps": [{"do": "click", "name": "Copy"}]}"#))
+        assert reply.is_refusal && reply.text.contains("The person stopped this")
+        assert did("perform") == 0
+    }
+}
+
+test "a choice is made in a pop-up, and one that is not there closes it again" {
+    provide { Letter, Says(.No) } {
+        let s = Session.new("Test", .Ask)
+        assert s.call("act", given(r#"{"window": "w7", "steps": {"do": "choose", "name": "From", "choice": "work"}}"#)).text.contains("1. chose “work” in “From”")
+        assert did("strike") == 0
+        assert s.call("act", given(r#"{"do": "choose", "name": "From", "choice": "Moon"}"#)).text.contains("has no “Moon”. It has \"Home\" [ref=e21], \"Work\" [ref=e22].")
+        assert did("strike") == 1
+    }
+}
+
+test "a menu item is found by its path" {
+    provide { Letter, Says(.No) } {
+        let s = Session.new("Test", .Ask)
+        assert s.call("act", given(r#"{"window": "w7", "do": "menu", "path": "File > Export > PNG"}"#)).text.contains("1. chose File > Export > PNG")
+        assert Record.asked().contains("{\"do\":\"perform\",\"thing\":32,\"deed\":\"press\"}")
+        assert s.call("act", given(r#"{"do": "menu", "path": "File > Close"}"#)).text.contains("is dimmed")
+        assert s.call("act", given(r#"{"do": "menu", "path": "File > Moon"}"#)).text.contains("There is no “Moon” there. There are \"Export…\"")
+    }
+}
+
+test "what is not there is waited for and then said" {
+    provide { Letter, Says(.No) } {
+        let s = Session.new("Test", .Ask)
+        assert s.call("act", given(r#"{"window": "w7", "do": "click", "name": "Moon"}"#)).text.contains("Nothing in the window is called “Moon”")
+        assert s.call("act", given(r#"{"do": "wait", "gone": "Letter", "seconds": 2}"#)).text.contains("It did not come about in 2.0 seconds")
+        assert s.call("act", given(r#"{"do": "wait", "text": "send"}"#)).text.contains("waited")
+        assert s.call("act", given(r#"{"do": "click", "ref": "e6"}"#)).text.contains("is dimmed")
+        assert s.call("act", given(r#"{"do": "click", "role": "button", "nth": 3}"#)).text.contains("There are only 2 of “button”")
+    }
+}
+
+test "a window is meant by its number, its app or its title" {
+    provide { Letter, Says(.No) } {
+        assert window_named("w8")?.app == "Notes"
+        assert window_named("Mail")?.id == 7
+        assert window_named("to write")?.id == 8
+        assert (try window_named("Moon")).is_err()
+        let s = Session.new("Test", .Ask)
+        assert s.call("view", given("{}")).text.contains("Say which window")
+        assert s.call("dance", given("{}")).is_refusal
+    }
+}
+
+test "a picture comes with the refs asked for" {
+    provide { Letter, Says(.No) } {
+        let s = Session.new("Test", .Ask)
+        let reply = s.call("look", given(r#"{"window": "w7", "marks": true}"#))
+        assert reply.picture is .Some(picture) && picture.width == 400
+        let asks = Record.asked()
+        assert asks[asks.len() - 1].contains("\"label\":\"e3\"")
+    }
+}
+
+test "every tool has a schema that is JSON" {
+    for tool in tools(.Full) { assert std.json.Value.parse(tool.schema)?.is_object() }
+    assert tools(.Full).len() == 6
+}

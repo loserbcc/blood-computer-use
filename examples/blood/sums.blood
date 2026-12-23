@@ -1,0 +1,20 @@
+/// Has Calculator work out 7 × 6 while you do something else.
+namespace computer.examples.sums
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, computer.MacSys, computer.Mac.Live, computer.Person.Alert } {
+        let session = computer.Session.new("Sums", .Ask)
+        let calls: Vec<(str, str)> = [
+            ("open", r#"{"app": "Calculator"}"#),
+            ("act", r#"{"steps": [{"do": "press", "key": "Escape"}, {"do": "type", "text": "7*6="}]}"#),
+            ("view", r#"{"read": true}"#),
+        ]
+        for (tool, given) in calls {
+            let reply = session.call(tool, std.json.Value.parse(given) ?? std.json.Value.Null)
+            std.sys.Stdio.eprintln(reply.text)
+            if reply.is_refusal { return 1 }
+        }
+        session.rest()
+        0
+    }
+}

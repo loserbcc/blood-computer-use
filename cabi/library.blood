@@ -1,0 +1,102 @@
+/// What the C library does. README.md and examples say how it is used from other languages.
+namespace computer.cabi
+
+@export("COMPUTER_USE_READ")
+pub const READ: u32 = 0
+@export("COMPUTER_USE_ASK")
+pub const ASK: u32 = 1
+@export("COMPUTER_USE_FULL")
+pub const FULL: u32 = 2
+
+/// Something went wrong inside the library. `computer_use_last_trap_msg` tells what.
+@export("COMPUTER_USE_FAILED")
+pub const FAILED: i32 = 0
+@export("COMPUTER_USE_OK")
+pub const OK: i32 = 1
+/// Another thread is using the session.
+@export("COMPUTER_USE_BUSY")
+pub const BUSY: i32 = -1
+/// There is no such session or mode, or what was given is not JSON.
+@export("COMPUTER_USE_MISUSE")
+pub const MISUSE: i32 = -2
+
+priv struct Work {
+    priv session: computer.Session
+    /// What the last call came to, until the next.
+    priv answer: str
+}
+
+priv const KEY: std.hot.BoxKey<Work> = std.hot.box_key<Work>()
+
+priv fn mode_of(number: u32) -> Option<computer.Mode> {
+    match number { READ => .Some(.Read), ASK => .Some(.Ask), FULL => .Some(.Full), _ => .None }
+}
+
+/// Copies as much as fits, and says how long it all is.
+priv fn copy(words: str, mut out: [u8]) -> u64 {
+    let bytes = std.bytes.of_str(words)
+    for n in 0..std.num.min(bytes.len(), out.len()) { out[n] = bytes[n] }
+    bytes.len()
+}
+
+/// Starts a piece of work. `name` is what the person sees in the menu bar and in questions.
+@export("computer_use_open")
+pub fn open(name: [u8], mode: u32, mut session: u64) -> i32 {
+    let .Some(meant) = mode_of(mode) else { return MISUSE }
+    let work = Work { session: computer.Session.new(std.text.from_utf8_lossy(name), meant), answer: "" }
+    let .Ok(handle) = std.hot.try_box_new_shared_with_key(move work, KEY) else { return FAILED }
+    session = handle
+    OK
+}
+
+/// Uses a tool, and says how many bytes the answer has. `computer_use_answer` then copies it.
+@export("computer_use_call")
+pub fn call(session: u64, tool: [u8], given: [u8], mut length: u64) -> i32 {
+    let .Ok(asked) = try std.json.Value.parse(std.text.from_utf8_lossy(given)) else { return MISUSE }
+    let ticket = match std.hot.try_box_ticket<Work>(session, KEY) { .Busy => return BUSY, .Invalid => return MISUSE, .Claimed(t) => move t }
+    let (lease, work) = std.hot.box_open(move ticket)
+    provide { computer.MacSys, computer.Mac.Live, computer.Person.Alert } {
+        work.answer = work.session.call(std.text.from_utf8_lossy(tool), asked).json()
+    }
+    length = std.bytes.of_str(work.answer).len()
+    std.hot.box_restore(move lease, move work)
+    OK
+}
+
+/// Copies what the last call came to.
+@export("computer_use_answer")
+pub fn answer(session: u64, mut out: [u8]) -> i32 {
+    let ticket = match std.hot.try_box_ticket<Work>(session, KEY) { .Busy => return BUSY, .Invalid => return MISUSE, .Claimed(t) => move t }
+    let (lease, work) = std.hot.box_open(move ticket)
+    let _ = copy(work.answer, mut out)
+    std.hot.box_restore(move lease, move work)
+    OK
+}
+
+/// Ends a piece of work, and takes its sign in the menu bar away.
+@export("computer_use_close")
+pub fn close(session: u64) -> i32 {
+    let ticket = match std.hot.try_box_ticket<Work>(session, KEY) { .Busy => return BUSY, .Invalid => return MISUSE, .Claimed(t) => move t }
+    let (lease, work) = std.hot.box_open(move ticket)
+    provide { computer.MacSys, computer.Mac.Live } { work.session.rest() }
+    std.hot.box_retire(move lease)
+    OK
+}
+
+/// Copies the guide and the tools, as JSON, and returns how long that is. Nothing is copied into no space.
+@export("computer_use_tools")
+pub fn tools(mode: u32, mut out: [u8]) -> u64 {
+    let .Some(meant) = mode_of(mode) else { return 0 }
+    copy(computer.tools_json(meant), mut out)
+}
+
+/// Stops the work of every session from any thread, as the Stop in the menu bar does, until `computer_use_go_on`.
+@export("computer_use_stop")
+pub fn stop() -> i32 {
+    provide { computer.MacSys, computer.Mac.Live } { if (try computer.stop()) is .Ok(_) { OK } else { FAILED } }
+}
+
+@export("computer_use_go_on")
+pub fn go_on() -> i32 {
+    provide { computer.MacSys, computer.Mac.Live } { if (try computer.go_on()) is .Ok(_) { OK } else { FAILED } }
+}

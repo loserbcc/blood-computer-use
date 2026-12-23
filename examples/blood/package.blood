@@ -1,0 +1,10 @@
+/// Has Calculator work something out, from Blood.
+Package {
+    name: "computer.examples.sums"
+    entry: "computer.examples.sums.main"
+    src: "."
+    caps: [.Stdio]
+    // The package has Objective-C in it, which a program that depends on it has to allow.
+    deps: [Dep { name: "computer", allow_ffi: true }]
+    ffi: Ffi {}
+}

@@ -1,0 +1,40 @@
+namespace computer.cli
+
+priv fn cancel(id: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}" }
+
+priv fn hear(mut inbox: Inbox, words: str) { inbox.take(std.bytes.of_str(words)) }
+
+test "lines are put together from what comes" {
+    let inbox = Inbox.new()
+    hear(mut inbox, "one\ntw")
+    assert inbox.next() == .Some("one")
+    assert inbox.next() is .None
+    hear(mut inbox, "o\nthree")
+    assert inbox.next() == .Some("two")
+    inbox.take([])
+    assert inbox.next() == .Some("three")
+    assert inbox.is_over
+}
+
+test "only the request being worked on is called off" {
+    let inbox = Inbox.new()
+    hear(mut inbox, "${cancel("7")}\n")
+    assert !inbox.is_called_off()
+    inbox.current = called_off(cancel("8"))
+    assert !inbox.is_called_off()
+    inbox.current = called_off(cancel("7"))
+    assert inbox.is_called_off()
+}
+
+test "a request whose client went away is called off" {
+    let inbox = Inbox.new()
+    inbox.current = called_off(cancel("\"a\""))
+    assert !inbox.is_called_off()
+    inbox.take([])
+    assert inbox.is_called_off()
+}
+
+test "nothing else is taken for calling off" {
+    assert called_off("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"requestId\":7}}") is .None
+    assert called_off("notifications/cancelled") is .None
+}

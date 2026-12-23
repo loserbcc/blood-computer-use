@@ -1,0 +1,87 @@
+/// Keys by name, as the keyboard of a Mac numbers them.
+namespace computer
+
+priv const RETURN: u32 = 36
+priv const SPACE: u32 = 49
+priv const BACKSPACE: u32 = 51
+
+/// Reads a key such as `Enter` or `cmd+shift+a`.
+pub fn Stroke.read(words: str) -> Stroke fails { Refusal } {
+    let words = words.trim()
+    // The key may be a plus itself.
+    let cut_at = if words.ends_with("+") { if words.len() > 1 { words.len() - 2 } else { 0 } } else { std.text.rfind(words, "+") ?? 0 }
+    let (before, key) = if words == "+" || cut_at == 0 && !words.starts_with("+") && !words.contains("+") { ("", words.clone()) }
+        else { (words[0..cut_at].clone(), words[cut_at + 1..words.len()].clone()) }
+    let mods: Vec<Mod> = []
+    for name in before.split("+") {
+        if name.is_empty() { continue }
+        let .Some(held) = Mod.read(name) else { fail refused("There is no modifier $name. There are cmd, shift, option and ctrl.") }
+        mods.push(held)
+    }
+    if named(std.text.lower(key.trim())) is .Some(found) { return Stroke { code: found.0, types: std.text.from_scalar(found.1), mods } }
+    if char_count(key) != 1 { fail refused("There is no key $key. Use names such as Enter, Tab, Escape, ArrowDown, or cmd+a.") }
+    let typed = typing(key)
+    for held in typed.mods { if !mods.contains(held) { mods.push(held) } }
+    Stroke { code: typed.code, types: typed.types.clone(), mods }
+}
+
+pub fn Mod.read(name: str) -> Option<Mod> {
+    match std.text.lower(name.trim()) {
+        "cmd" | "command" | "meta" | "super" | "mod" | "controlormeta" => .Some(.Command),
+        "shift" => .Some(.Shift),
+        "alt" | "option" | "opt" => .Some(.Option),
+        "ctrl" | "control" => .Some(.Control),
+        _ => .None,
+    }
+}
+
+/// The number of a key that has a name, and the character it types.
+priv fn named(name: str) -> Option<(u32, u32)> {
+    match name {
+        "enter" | "return" => .Some((RETURN, 0x0D)),
+        "tab" => .Some((48, 0x09)),
+        "space" => .Some((SPACE, 0x20)),
+        "backspace" => .Some((BACKSPACE, 0x7F)),
+        "delete" => .Some((117, 0xF728)),
+        "escape" | "esc" => .Some((53, 0x1B)),
+        "left" | "arrowleft" => .Some((123, 0xF702)),
+        "right" | "arrowright" => .Some((124, 0xF703)),
+        "down" | "arrowdown" => .Some((125, 0xF701)),
+        "up" | "arrowup" => .Some((126, 0xF700)),
+        "home" => .Some((115, 0xF729)),
+        "end" => .Some((119, 0xF72B)),
+        "pageup" => .Some((116, 0xF72C)),
+        "pagedown" => .Some((121, 0xF72D)),
+        "f1" => .Some((122, 0xF704)),
+        "f2" => .Some((120, 0xF705)),
+        "f3" => .Some((99, 0xF706)),
+        "f4" => .Some((118, 0xF707)),
+        "f5" => .Some((96, 0xF708)),
+        "f6" => .Some((97, 0xF709)),
+        "f7" => .Some((98, 0xF70A)),
+        "f8" => .Some((100, 0xF70B)),
+        "f9" => .Some((101, 0xF70C)),
+        "f10" => .Some((109, 0xF70D)),
+        "f11" => .Some((103, 0xF70E)),
+        "f12" => .Some((111, 0xF70F)),
+        _ => .None,
+    }
+}
+
+/// The key that types a character. One on no key goes as if it had one.
+priv fn typing(letter: str) -> Stroke {
+    // What the keys numbered from 0 type on an American keyboard, without Shift and with it.
+    let plain = "asdfhgzxcv§bqweryt123465=97-80]ou[ip\rlj'k;\\,/nm.\t `"
+    let shifted = "ASDFHGZXCV±BQWERYT!@#$$^%+(&_*)}OU{IP\rLJ\"K:|<?NM>\t ~"
+    let code: u32 = 0
+    for c in plain.chars() {
+        if std.text.from_scalar(c) == letter { return Stroke { code, types: letter.clone(), mods: [] } }
+        code += 1
+    }
+    code = 0
+    for c in shifted.chars() {
+        if std.text.from_scalar(c) == letter { return Stroke { code, types: letter.clone(), mods: [.Shift] } }
+        code += 1
+    }
+    Stroke { code: 0, types: letter.clone(), mods: [] }
+}

@@ -1,0 +1,205 @@
+/// What the things in a window are called, how they read as lines, and how one is found by its name.
+namespace computer
+
+/// The most words of one thing on its line.
+priv const LONGEST: u64 = 300
+
+/// The number a thing in a window goes by, from a ref such as `e12`.
+priv fn read_ref(words: str) -> u64 fails { Refusal } {
+    let bare = words.trim().replace("[", "").replace("]", "").replace("@", "").replace("ref=", "")
+    let thing: Option<u64> = if bare.starts_with("e") { try std.num.parse_u64(bare[1..bare.len()]) } else { .None }
+    if thing is .Some(number) { return number }
+    fail refused("$words is not a ref. They look like e12, and are in what view shows.")
+}
+
+/// What a thing is, in the words web pages use too.
+priv fn role_of(control: Control) -> str {
+    match control.kind.clone() ?? "" {
+        "SearchField" => return "searchbox",
+        "ContentEditable" => return "textbox",
+        "Switch" => return "switch",
+        "TabButton" => return "tab",
+        _ => {}
+    }
+    match control.role {
+        "SearchField" => "searchbox",
+        "TextField" | "TextArea" => "textbox",
+        "PopUpButton" => "popup",
+        "MenuButton" => "menu button",
+        "RadioButton" => "radio",
+        "StaticText" => "text",
+        "MenuItem" | "MenuBarItem" => "menuitem",
+        "DisclosureTriangle" => "disclosure",
+        "WebArea" => "page",
+        role => std.text.lower(role),
+    }
+}
+
+priv fn quoted(words: str) -> str {
+    let line = one_line(words)
+    let end = after_chars(line, LONGEST)
+    if end == line.len() { "\"$line\"" } else { "\"${line[0..end]}…\"" }
+}
+
+priv fn is_ticked(control: Control) -> bool { control.role == "CheckBox" || control.role == "RadioButton" }
+
+/// Whether something that can be ticked is.
+priv fn is_on(control: Control) -> bool { control.value is .Some(value) && value != "0" }
+
+/// A thing as a line says it, such as `button "Save" [ref=e4] [focused]`.
+priv fn line_of(control: Control) -> str {
+    let role = role_of(control)
+    if role == "text" { return "text [ref=e${control.id}]: ${quoted(control.value.clone() ?? control.name.clone() ?? "")}" }
+    let line = role
+    if control.name is .Some(name) { line.push(" ${quoted(name)}") }
+    line.push(" [ref=e${control.id}]")
+    // A menu is said to be closed even when nobody asked for it to open.
+    let unfolds = !control.role.starts_with("Menu")
+    let states: Vec<(bool, str)> = [
+        (control.disabled, "dimmed"), (is_ticked(control) && is_on(control), "on"), (control.selected, "selected"), (unfolds && control.open == .Some(true), "open"),
+        (unfolds && control.open == .Some(false), "closed"), (control.secret, "password"), (control.hidden, "scrolled away"), (control.can.contains(.Scroll), "scrolls"),
+        (control.focused && control.role != "Window", "focused"),
+    ]
+    for (is_so, state) in states { if is_so { line.push(" [$state]") } }
+    if control.keys is .Some(keys) { line.push(" ($keys)") }
+    if control.address is .Some(address) && !address.is_empty() { line.push(" → ${short(address)}") }
+    let value = if is_ticked(control) || control.value == control.name { Option<str>.None } else { control.value.clone() }
+    if value is .Some(words) { line.push(": ${quoted(words)}") }
+    else if control.hint is .Some(hint) { line.push(" (shows ${quoted(hint)})") }
+    if control.cut { line.push(" [more to read]") }
+    if control.left > 0 { line.push(" … ${control.left} more scrolled away") }
+    line
+}
+
+/// How many of `controls` from `n` on are inside the one before it, which is `depth` deep.
+priv fn count_inside(controls: [Control], n: u64, depth: u32) -> u64 {
+    let at = n
+    while at < controls.len && controls[at].depth > depth { at += 1 }
+    at - n
+}
+
+/// The words of a row that has only one thing to say, which are its name.
+priv fn only_words(controls: [Control], n: u64) -> Option<str> {
+    if controls[n].role != "Row" || controls[n].name is .Some(_) { return .None }
+    let said: Option<str> = .None
+    for inside in controls[n + 1..n + 1 + count_inside(controls, n + 1, controls[n].depth)] {
+        let words = inside.value.clone() ?? inside.name.clone() ?? ""
+        if words.is_empty() { continue }
+        if said is .Some(_) { return .None }
+        said = .Some(words)
+    }
+    said
+}
+
+/// Gives rows with one thing to say that as their name, which is what people call them by.
+priv fn with_row_names(controls: [Control]) -> Vec<Control> {
+    let named = controls.to_vec()
+    for n in 0..controls.len { if only_words(controls, n) is .Some(words) { named[n].name = .Some(words.clone()) } }
+    named
+}
+
+/// What is in a window as lines, without the groups that say nothing and words said twice.
+priv fn lines_of(controls: [Control]) -> Vec<Line> {
+    // Things of these kinds only hold others.
+    let holders: Vec<str> = ["", "Group", "Unknown", "SplitGroup", "LayoutArea", "LayoutItem", "ScrollArea", "GenericElement", "Section", "Cell", "Column", "Image", "Splitter", "Ruler"]
+    let items: Vec<Item> = []
+    for control in controls {
+        let name = control.name.clone() ?? control.value.clone() ?? ""
+        let says_nothing = name.trim().is_empty() && control.hint is .None
+        let is_usable = for can in control.can { if can != .Menu && can != .Select { break true } } else { false }
+        let worth: Worth = if control.role == "StaticText" { if says_nothing { .Nothing } else { .Words } }
+            else if says_nothing && !is_usable && !control.focused && control.left == 0 && holders.contains(control.role) { .Nothing }
+            else { .Line }
+        items.push(Item { depth: control.depth, worth, name })
+    }
+    let depths = outline(items)
+    let lines: Vec<Line> = []
+    for n in 0..controls.len { if depths[n] is .Some(depth) { lines.push(Line { depth, text: line_of(controls[n]) }) } }
+    lines
+}
+
+/// Only the words in a window, for reading.
+priv fn words_of(controls: [Control]) -> str {
+    let out = ""
+    let readable: Vec<str> = ["StaticText", "TextArea", "TextField", "Heading"]
+    for control in controls {
+        if control.secret || !readable.contains(control.role) && (control.kind.clone() ?? "") != "ContentEditable" { continue }
+        let words = control.value.clone() ?? control.name.clone() ?? ""
+        if !words.trim().is_empty() { out.push("${words.trim_end()}\n") }
+    }
+    out
+}
+
+/// What a thing goes by where people read of it.
+priv fn called(control: Control) -> str {
+    let words = control.name.clone() ?? control.hint.clone() ?? if control.secret { "" } else { control.value.clone() ?? "" }
+    if words.is_empty() { "the ${role_of(control)}" } else { "“${short(words)}”" }
+}
+
+priv fn plain(words: str) -> str { std.text.lower(words.trim().replace("…", "").trim_bytes({ b => b == '.' || b == ':' || b == ' ' })) }
+
+/// How well a name fits what is wanted: 0 when it is just that, 1 when it begins so, 2 when it has it, or not at all.
+priv fn fit(name: str, wanted: str) -> Option<u64> {
+    if name == wanted { .Some(0) } else if name.starts_with(wanted) { .Some(1) } else if name.contains(wanted) { .Some(2) } else { .None }
+}
+
+priv fn is_role(control: Control, wanted: str) -> bool {
+    let meant = match wanted { "textfield" | "text field" | "textarea" => "textbox", "popupbutton" | "pop-up button" | "select" => "popup", other => other.clone() }
+    role_of(control) == meant || std.text.lower(control.role) == wanted.replace(" ", "")
+}
+
+/// Where in `controls` the things are that a name and a role are meant for: those just so called, else those that begin
+/// so, else those with it.
+priv fn matching(controls: [Control], name: Option<str>, role: Option<str>) -> Vec<u64> {
+    let of_role: Vec<u64> = []
+    for n in 0..controls.len { if role is .None || role is .Some(wanted) && is_role(controls[n], plain(wanted)) { of_role.push(n) } }
+    let .Some(given) = name else { return of_role }
+    let wanted = plain(given)
+    let best: u64 = 3
+    let found: Vec<u64> = []
+    for n in of_role {
+        let nearest: u64 = 3
+        for words in [controls[n].name.clone(), controls[n].hint.clone(), controls[n].value.clone()] {
+            if words is .Some(said) && fit(plain(said), wanted) is .Some(distance) { nearest = std.num.min(nearest, distance) }
+        }
+        if nearest < best { best = nearest; found.clear() }
+        if nearest == best && nearest < 3 { found.push(n) }
+    }
+    // Words beside a control often say the same as it.
+    let usable = [n for n in found if !controls[n].can.is_empty() || controls[n].disabled]
+    if usable.is_empty() { found } else { usable }
+}
+
+/// The middle of what a window shows of a thing, where it can be pressed. `.None` when it is out of view.
+priv fn middle(controls: [Control], n: u64, window: [f64]) -> Option<(f64, f64)> {
+    let .Some(place) = controls[n].place else { return .None }
+    let (left, top) = (std.num.max(place[0], 0.0), std.num.max(place[1], 0.0))
+    let (right, bottom) = (std.num.min(place[0] + place[2], window[2]), std.num.min(place[1] + place[3], window[3]))
+    let depth = controls[n].depth
+    let at = n
+    while at > 0 {
+        at -= 1
+        if controls[at].depth >= depth { continue }
+        depth = controls[at].depth
+        if (controls[at].role == "ScrollArea" || controls[at].role == "WebArea") && controls[at].place is .Some(around) {
+            left = std.num.max(left, around[0])
+            top = std.num.max(top, around[1])
+            right = std.num.min(right, around[0] + around[2])
+            bottom = std.num.min(bottom, around[1] + around[3])
+        }
+    }
+    if right > left && bottom > top { .Some(((left + right) / 2.0, (top + bottom) / 2.0)) } else { .None }
+}
+
+/// Choices in a menu, for whoever has to take one.
+priv fn choices(menu: [Control]) -> str {
+    let most: u64 = 60
+    let said: Vec<str> = []
+    for item in menu {
+        if said.len() == most { break }
+        if item.name is .Some(name) { said.push("${quoted(name)} [ref=e${item.id}]${if item.selected { " [on]" } else { "" }}${if item.disabled { " [dimmed]" } else { "" }}") }
+    }
+    if said.is_empty() { return "nothing" }
+    let more = if menu.len > most { " and ${menu.len - most} more" } else { "" }
+    "${std.text.join(said, ", ")}$more"
+}

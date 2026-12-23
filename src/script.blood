@@ -1,0 +1,91 @@
+/// Which AppleScripts only look.
+namespace computer
+
+priv fn is_named(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte == '$'
+}
+
+/// Commands of an app that only look, and what may come first on a line of AppleScript besides.
+const ASKS: str = "get count return exists tell end if else try on error repeat considering ignoring with using exit log not the every first last name path properties set"
+/// What an AppleScript acts with, wherever on a line it is.
+const ACTS: str = "do run load store make new delete remove erase empty move duplicate copy save close quit send reply forward post print open activate launch reopen click press perform keystroke key select show reveal add create put write eof mount eject shut restart sleep log out start stop play pause increase decrease install update display choose beep say delay clipboard password system attribute call method"
+
+/// What may stand where a word of AppleScript is.
+@derive(Copy)
+priv enum Stands {
+    /// Where a command goes, so it must be one that looks.
+    Commanding
+    /// Where a value goes, which a command could also give.
+    Valued
+    Following
+}
+
+/// Whether what comes next cannot be what a command is about: the end, a sign, or `of`.
+priv fn is_alone(code: [u8], from: u64) -> bool {
+    let at = from
+    while at < code.len && (code[at] == ' ' || code[at] == '\t') { at += 1 }
+    if at == code.len || code[at] != '"' && code[at] != '{' && code[at] != '(' && !is_named(code[at]) { return true }
+    let start = at
+    while at < code.len && is_named(code[at]) { at += 1 }
+    is_small_one(code[start..at], "of is as and or")
+}
+
+/// Whether an AppleScript can do nothing but look at apps. What is not known is taken to act, so a script
+/// that is only unusual is asked about, and one that acts never runs unasked.
+priv fn script_looks(code: [u8]) -> bool {
+    let at: u64 = 0
+    let stands: Stands = .Commanding
+    let in_text = false
+    // Whether the line begins with `set` or with `tell`, and how many words of it have gone by.
+    let sets = false
+    let tells = false
+    let words: u64 = 0
+    while at < code.len {
+        let byte = code[at]
+        if in_text {
+            if byte == '\\' { at += 1 }
+            if byte == '"' { in_text = false }
+            at += 1
+            continue
+        }
+        // Raw codes, long lines and comments could hide what is done.
+        if byte >= 128 || byte == '#' || byte == '|' { return false }
+        if (byte == '-' || byte == '(') && at + 1 < code.len && (code[at + 1] == '-' || code[at + 1] == '*') { return false }
+        if byte == '"' { in_text = true; stands = .Following; at += 1; continue }
+        if byte == '\n' || byte == '\r' { stands = .Commanding; sets = false; tells = false; words = 0; at += 1; continue }
+        if byte == '(' || byte == '{' || byte == ',' || byte == '&' { stands = .Valued; at += 1; continue }
+        if !is_named(byte) { at += 1; continue }
+        let start = at
+        while at < code.len && is_named(code[at]) { at += 1 }
+        let word = code[start..at]
+        words += 1
+        if is_small_one(word, ACTS) || words > 1 && is_small_one(word, "set") { return false }
+        let is_known = is_small_one(word, ASKS) || byte >= '0' && byte <= '9'
+        match stands {
+            .Commanding => { if !is_known { return false } }
+            .Valued => { if !is_known && !is_alone(code, at) { return false } }
+            .Following => {}
+        }
+        if words == 1 {
+            sets = is_small_one(word, "set")
+            tells = is_small_one(word, "tell")
+        }
+        // Only a name of the script's own is given a value: `set found to`, and not `set name of`.
+        if sets && words == 3 && !is_small_one(word, "to") { return false }
+        let is_to = is_small_one(word, "to")
+        stands = if is_small_one(word, "then else") || is_to && tells { .Commanding } else if is_to || is_small_one(word, "return if and or not is") { .Valued } else { .Following }
+    }
+    !in_text
+}
+
+/// Whether a word is one of `names`, whatever its case.
+priv fn is_small_one(word: [u8], names: str) -> bool {
+    for name in names.split(" ") {
+        let same = std.bytes.of_str(name)
+        if same.len() != word.len { continue }
+        let is_same = true
+        for n in 0..word.len { if small(word[n]) != same[n] { is_same = false } }
+        if is_same { return true }
+    }
+    false
+}

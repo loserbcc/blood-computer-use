@@ -1,0 +1,60 @@
+/// The server against a Mac that lets it do nothing, and a client that never calls anything off.
+namespace computer.cli
+
+priv layer Closed: computer.Mac {
+    fn ask(_request: str) -> str { "{\"value\":{\"act\":false,\"see\":false,\"host\":\"Test\"}}" }
+    fn is_stopped() -> bool { false }
+}
+
+priv layer Nobody: computer.Person { fn agrees(_title: str, _words: str) -> computer.Consent fails { computer.Refusal } { .Nothing } }
+
+priv layer Patient: Input {
+    fn next() -> Option<str> fails { std.sys.IoError } { .None }
+    fn start(_id: jsonrpc.Id) {}
+    fn is_called_off() -> bool { false }
+}
+
+priv const META: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+
+/// What the server says to requests of one client, the last of them.
+priv fn heard(mode: computer.Mode, lines: [str]) -> str {
+    provide { Closed, Nobody, Patient } {
+        let server = Server.new(mode)
+        let last = ""
+        for line in lines { last = server.answer(line) ?? "" }
+        last
+    }
+}
+
+priv fn request(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{$params}}" }
+
+test "a client without a handshake finds the server and its tools" {
+    let found = heard(.Ask, [request("server/discover", META)])
+    assert found.contains("\"supportedVersions\":[\"2026-07-28\"]")
+    assert found.contains("\"resultType\":\"complete\"")
+    let tools = heard(.Ask, [request("tools/list", META)])
+    assert tools.contains("\"name\":\"act\"")
+    assert tools.contains("\"cacheScope\":\"private\"")
+    assert !heard(.Read, [request("tools/list", META)]).contains("\"name\":\"act\"")
+}
+
+test "an older client is answered in its own revision" {
+    let hello = request("initialize", r#""protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"old","version":"1"}"#)
+    assert heard(.Ask, [hello.clone()]).contains("\"protocolVersion\":\"2025-06-18\"")
+    assert heard(.Ask, [hello.clone(), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"]).is_empty()
+    let tools = heard(.Ask, [hello.clone(), request("tools/list", "")])
+    assert tools.contains("\"name\":\"view\"") && !tools.contains("resultType")
+}
+
+test "a revision that is not spoken is refused with those that are" {
+    let answer = heard(.Ask, [request("tools/list", META.replace("2026-07-28", "2099-01-01"))])
+    assert answer.contains("-32022") && answer.contains("\"supported\":[\"2026-07-28\"]")
+}
+
+test "what a tool refuses is told to the model and is no error of the protocol" {
+    let answer = heard(.Ask, [request("tools/call", "$META,\"name\":\"windows\",\"arguments\":{}")])
+    assert answer.contains("\"isError\":true") && answer.contains("Accessibility")
+    assert heard(.Ask, [request("tools/call", "$META,\"name\":\"fly\"")]).contains("-32602")
+    assert heard(.Ask, [request("fly", META)]).contains("-32601")
+    assert heard(.Ask, ["{"]).contains("-32700")
+}

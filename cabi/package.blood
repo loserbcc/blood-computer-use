@@ -1,0 +1,8 @@
+/// The tools of `computer` behind a C interface, for Swift, Python, Rust, C and whatever else can call a C library.
+Package {
+    name: "computer.cabi"
+    src: "."
+    caps: []
+    deps: [Dep { name: "computer", allow_ffi: true }]
+    ffi: Ffi { symbols: ["computer_use_*"] }
+}

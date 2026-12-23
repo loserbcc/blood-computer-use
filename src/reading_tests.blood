@@ -1,0 +1,76 @@
+namespace computer
+
+priv fn numbers(found: Vec<Option<u64>>) -> Vec<i64> { [match one { .Some(n) => n.to_i64(), .None => -1 } for one in found] }
+
+test "lines that stayed are told from new ones" {
+    assert numbers(kept(["a", "b", "c", "d"], ["a", "x", "c", "d", "e"])) == [0, -1, 2, 3, -1]
+    assert numbers(kept(["a", "b"], ["a", "b"])) == [0, 1]
+    assert numbers(kept(["a"], ["b"])) == [-1]
+    assert numbers(kept([], ["b"])) == [-1]
+    assert numbers(kept(["a", "b", "c"], ["c", "a", "b"])) == [-1, 0, 1]
+}
+
+test "a line is found by all its words in any case" {
+    let lines: Vec<str> = ["- button \"Place Order\"", "- link \"Orders\"", "- text: a place"]
+    assert lines_with("order place", lines) == [0]
+    assert lines_with("ORDER", lines) == [0, 1]
+    assert lines_with("", lines).is_empty()
+}
+
+test "a long list gives way and what is after it stays" {
+    let depths: Vec<u32> = [0, 1, 1, 2, 1, 1, 0]
+    let sizes: Vec<u64> = [10, 100, 100, 100, 100, 100, 10]
+    assert fold(depths, sizes, 1000) == [.Shown, .Shown, .Shown, .Shown, .Shown, .Shown, .Shown]
+    assert fold(depths, sizes, 370) == [.Shown, .Shown, .Shown, .Shown, .Left(2), .Hidden, .Shown]
+    assert fold(depths, sizes, 200) == [.Shown, .Shown, .Left(3), .Hidden, .Hidden, .Hidden, .Left(1)]
+}
+
+test "groups that say nothing give way to what is in them" {
+    // A window with a group in a group, a button with its own words inside, and other words.
+    let items: Vec<Item> = [
+        Item { depth: 0, worth: .Line, name: "Mail" }, Item { depth: 1, worth: .Nothing, name: "" }, Item { depth: 2, worth: .Nothing, name: "" },
+        Item { depth: 3, worth: .Line, name: "Send now" }, Item { depth: 4, worth: .Words, name: "Send" }, Item { depth: 3, worth: .Words, name: "To Ann" },
+    ]
+    assert outline(items) == [.Some(0), .None, .None, .Some(1), .None, .Some(1)]
+}
+
+priv fn sight(lines: Vec<(u32, str)>) -> Vec<Line> { [Line { depth: line.0, text: line.1.clone() } for line in lines] }
+
+test "only what changed is told, with where it is" {
+    let before = sight([(0, "main"), (1, "heading \"Cart\""), (1, "text: Empty"), (0, "footer")])
+    let after = sight([(0, "main"), (1, "heading \"Cart\""), (1, "text: 1 item"), (0, "footer")])
+    assert since(before, after) == .Some("What changed:\n  - main\n+   - text: 1 item\ngone: text: Empty\n")
+    assert since(after, after) == .Some("Nothing changed.\n")
+    let field = sight([(0, "textbox [ref=e1]: \"a\"")])
+    let used = sight([(0, "textbox [ref=e1] [focused]: \"a\"")])
+    assert since(field, used) == .Some("What changed:\n+ - textbox [ref=e1] [focused]: \"a\"\n")
+    assert since(used, field) == .Some("Nothing changed.\n")
+    let other = [Line { depth: 0, text: "text: $n" } for n in 0..40]
+    assert since(before, other) == .None
+}
+
+test "what is found comes with what holds it" {
+    let lines = sight([(0, "main"), (1, "form"), (2, "textbox \"Name\""), (2, "textbox \"Email\""), (2, "button \"Send\""), (1, "text: a"), (1, "text: b"), (1, "text: c")])
+    assert found_in(lines, ["send"]) == "1 found.\n- main\n  - form\n…\n    - textbox \"Email\"\n    - button \"Send\"\n  - text: a\n  - text: b\n…\n"
+    assert found_in(sight([(0, "row \"Row 42\" [ref=e150]")]), ["row 150"]).starts_with("Nothing")
+    assert found_in(lines, ["zebra"]).starts_with("Nothing")
+}
+
+test "a long list is cut and not what follows it" {
+    let lines = [Line { depth: 0, text: "list" }]
+    let all: Vec<Line> = []
+    for line in lines { all.push(line.clone()) }
+    for n in 0..2000 { all.push(Line { depth: 1, text: "listitem \"Something with a name of some length, $n\"" }) }
+    all.push(Line { depth: 0, text: "button \"Next\"" })
+    let shown = whole_of(all)
+    assert shown.len() < ROOM + 200
+    assert shown.contains("more here")
+    assert shown.ends_with("- button \"Next\"\n")
+}
+
+test "long words are read a part at a time" {
+    let words = std.text.repeat("é", READING + 10)
+    assert part_of(words, 0).ends_with("[10 more characters. Go on with offset 48000.]")
+    assert part_of(words, READING) == std.text.repeat("é", 10)
+    assert part_of("", 0).starts_with("There are no words")
+}

@@ -1,0 +1,322 @@
+// The pointer and the keys. They go to one window, wherever it is, while the person's own pointer and keys stay theirs;
+// or, when it is asked for, to the whole screen as the person's would.
+
+#import "computer_mac.h"
+#import <Carbon/Carbon.h>
+#import <dlfcn.h>
+#import <stdatomic.h>
+
+void bc_refuse(NSString *format, ...) {
+    va_list values;
+    va_start(values, format);
+    NSString *words = [[NSString alloc] initWithFormat:format arguments:values];
+    va_end(values);
+    @throw [[BCRefusal alloc] initWithName:@"BCRefusal" reason:words userInfo:nil];
+}
+
+// MARK: The window server's own ways
+
+// macOS offers these by no public name. Without them an app in the background may leave clicks be, so each is looked up
+// when it is first needed and done without when it is not there.
+static void (*sky_post)(pid_t, CGEventRef);
+static void (*sky_set_field)(CGEventRef, uint32_t, int64_t);
+static void (*sky_set_place)(CGEventRef, double, double);
+static int32_t (*sky_record)(const void *, const uint8_t *);
+static uint32_t (*sky_connection)(void);
+static int32_t (*sky_window_owner)(uint32_t, uint32_t, uint32_t *);
+static int32_t (*sky_process)(uint32_t, void *);
+static CFArrayRef (*sky_desktops)(uint32_t, int32_t, CFArrayRef);
+
+void *bc_symbol(const char *name) {
+    static void *library;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY); });
+    return dlsym(RTLD_DEFAULT, name) ?: library ? dlsym(library, name) : NULL;
+}
+
+static void find_symbols(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sky_post = bc_symbol("SLEventPostToPid");
+        sky_set_field = bc_symbol("SLEventSetIntegerValueField");
+        sky_set_place = bc_symbol("CGEventSetWindowLocation");
+        sky_record = bc_symbol("SLPSPostEventRecordTo");
+        sky_connection = bc_symbol("CGSMainConnectionID");
+        sky_window_owner = bc_symbol("SLSGetWindowOwner");
+        sky_process = bc_symbol("SLSGetConnectionPSN");
+        sky_desktops = bc_symbol("SLSCopySpacesForWindows");
+    });
+}
+
+BOOL bc_has_desktop(uint32_t window) {
+    find_symbols();
+    if (!sky_desktops || !sky_connection) return YES;
+    const int32_t every = 7;
+    NSArray *desktops = CFBridgingRelease(sky_desktops(sky_connection(), every, (__bridge CFArrayRef)@[@(window)]));
+    return desktops.count > 0;
+}
+
+/// The window that was last given the keys behind the others, until the person goes to another app.
+static _Atomic uint32_t keyed;
+
+static void forget_when_apps_change(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *change) { keyed = 0; }];
+    });
+}
+
+void bc_focus_quietly(uint32_t window) {
+    find_symbols();
+    forget_when_apps_change();
+    if (!sky_record || !sky_connection || !sky_window_owner || !sky_process) return;
+    uint32_t owner = 0;
+    uint8_t serial[8] = {0}, bytes[0xF8] = {0};
+    if (sky_window_owner(sky_connection(), window, &owner) || !owner || sky_process(owner, serial)) return;
+    // The record the window server itself sends to an app whose window becomes the key one.
+    bytes[0x04] = 0xF8;
+    bytes[0x08] = 0x0D;
+    bytes[0x8A] = 0x01;
+    memcpy(bytes + 0x3C, &window, sizeof window);
+    sky_record(serial, bytes);
+    // An app behind others believes it only once its window is pressed, so it is, at no place at all. This would close
+    // an open popover, so it is done once.
+    if (atomic_exchange(&keyed, window) == window) return;
+    bytes[0x8A] = 0;
+    bytes[0x3A] = 0x10;
+    memset(bytes + 0x20, 0xFF, 0x10);
+    for (uint8_t kind = kCGEventLeftMouseDown; kind <= kCGEventLeftMouseUp; kind++) {
+        bytes[0x08] = kind;
+        sky_record(serial, bytes);
+    }
+}
+
+// MARK: Where events go
+
+typedef struct {
+    uint32_t window;
+    pid_t owner;
+    CGPoint origin;
+    BOOL is_real;
+} Aim;
+
+/// Without a window, places are the screen's and the person's own pointer and keys are used.
+static Aim aim_at(NSNumber *window, BOOL is_real) {
+    find_symbols();
+    if (!window) return (Aim){.is_real = YES};
+    BCServed served = bc_served(window.unsignedIntValue);
+    return (Aim){window.unsignedIntValue, served.owner, served.bounds.origin, is_real};
+}
+
+static CGEventSourceRef own_source(void) {
+    static CGEventSourceRef source;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ source = CGEventSourceCreate(kCGEventSourceStatePrivate); });
+    return source;
+}
+
+static CGEventFlags flags_of(NSArray<NSString *> *mods) {
+    CGEventFlags flags = 0;
+    if ([mods containsObject:@"command"]) flags |= kCGEventFlagMaskCommand;
+    if ([mods containsObject:@"shift"]) flags |= kCGEventFlagMaskShift;
+    if ([mods containsObject:@"option"]) flags |= kCGEventFlagMaskAlternate;
+    if ([mods containsObject:@"control"]) flags |= kCGEventFlagMaskControl;
+    return flags;
+}
+
+// MARK: The pointer
+
+static void deliver_pointer(CGEventRef event, CGPoint local, CGMouseButton button, Aim aim) {
+    if (aim.is_real) return CGEventPost(kCGHIDEventTap, event);
+    CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, aim.window);
+    CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, aim.window);
+    if (!sky_post || !sky_set_field || !sky_set_place) return CGEventPostToPid(aim.owner, event);
+    const uint32_t button_number = 3, subtype = 7, target_process = 40, target_window = 51;
+    const int64_t trackpad = 3;
+    sky_set_field(event, button_number, button == kCGMouseButtonRight ? 1 : 0);
+    sky_set_field(event, subtype, trackpad);
+    // Apps made of web pages trust only an event that says whose it is, and which window's.
+    sky_set_field(event, target_process, aim.owner);
+    sky_set_field(event, target_window, aim.window);
+    sky_set_place(event, local.x, local.y);
+    sky_post(aim.owner, event);
+}
+
+static CGPoint place_of(NSDictionary *move) { return CGPointMake([move[@"x"] doubleValue], [move[@"y"] doubleValue]); }
+
+static void send_move(NSString *kind, NSDictionary *move, CGPoint local, CGPoint last, Aim aim) {
+    static NSDictionary<NSString *, NSNumber *> *types;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        types = @{@"hover": @(kCGEventMouseMoved), @"down": @(kCGEventLeftMouseDown), @"drag": @(kCGEventLeftMouseDragged), @"up": @(kCGEventLeftMouseUp),
+                  @"right_down": @(kCGEventRightMouseDown), @"right_up": @(kCGEventRightMouseUp)};
+    });
+    CGMouseButton button = [kind hasPrefix:@"right"] ? kCGMouseButtonRight : kCGMouseButtonLeft;
+    CGPoint place = CGPointMake(aim.origin.x + local.x, aim.origin.y + local.y);
+    CGEventRef event = CGEventCreateMouseEvent(aim.is_real ? NULL : own_source(), types[kind].unsignedIntValue, place, button);
+    if (!event) return;
+    CGEventSetIntegerValueField(event, kCGMouseEventClickState, MAX(1, [move[@"clicks"] integerValue]));
+    CGEventFlags flags = flags_of(move[@"mods"]);
+    if ([kind isEqual:@"drag"]) {
+        // Drawing apps want every point there is, and how far it is from the last.
+        flags |= kCGEventFlagMaskNonCoalesced;
+        CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, lround(local.x - last.x));
+        CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, lround(local.y - last.y));
+    }
+    CGEventSetFlags(event, flags);
+    deliver_pointer(event, local, button, aim);
+    CFRelease(event);
+}
+
+void bc_point(NSNumber *window, NSArray<NSDictionary *> *moves, BOOL is_real) {
+    if (!moves.count) return;
+    Aim aim = aim_at(window, is_real);
+    CGPoint last = place_of(moves[0]), before = CGPointZero;
+    bc_ghost(CGPointMake(aim.origin.x + last.x, aim.origin.y + last.y), aim.window);
+    if (aim.is_real) {
+        CGEventRef now = CGEventCreate(NULL);
+        before = CGEventGetLocation(now);
+        CFRelease(now);
+    } else {
+        bc_focus_quietly(aim.window);
+        usleep(15000);
+    }
+    static NSDictionary<NSString *, NSNumber *> *pauses;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ pauses = @{@"hover": @20000, @"down": @30000, @"right_down": @30000, @"drag": @8000, @"up": @60000, @"right_up": @60000}; });
+    for (NSDictionary *move in moves) {
+        CGPoint local = place_of(move);
+        send_move(move[@"kind"], move, local, last, aim);
+        last = local;
+        usleep(pauses[move[@"kind"]].unsignedIntValue);
+    }
+    if (aim.is_real) {
+        CGWarpMouseCursorPosition(before);
+        CGAssociateMouseAndMouseCursorPosition(true);
+    }
+}
+
+void bc_scroll(NSNumber *window, CGPoint from, double across, double down, BOOL is_real) {
+    Aim aim = aim_at(window, is_real);
+    if (!aim.is_real) bc_focus_quietly(aim.window);
+    CGPoint place = CGPointMake(aim.origin.x + from.x, aim.origin.y + from.y);
+    const double most = 120;
+    int steps = MAX(1, (int)ceil(MAX(fabs(across), fabs(down)) / most));
+    for (int n = 0; n < steps; n++) {
+        CGEventRef event = CGEventCreateScrollWheelEvent2(aim.is_real ? NULL : own_source(), kCGScrollEventUnitPixel, 2, (int32_t)(-down / steps), (int32_t)(-across / steps), 0);
+        if (!event) return;
+        CGEventSetLocation(event, place);
+        deliver_pointer(event, from, kCGMouseButtonLeft, aim);
+        CFRelease(event);
+        usleep(8000);
+    }
+}
+
+// MARK: Keys
+
+/// Which key types which letter on the keyboard in use. Input sources may only be read on the main thread, so when that
+/// is busy this is empty and the keys of an American keyboard are used.
+static NSDictionary<NSString *, NSNumber *> *layout(void) {
+    __block NSDictionary *found = @{};
+    void (^read)(void) = ^{
+        TISInputSourceRef source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+        if (!source) return;
+        CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+        NSMutableDictionary *codes = [NSMutableDictionary dictionary];
+        const uint16_t letters_end = 51;
+        for (uint16_t code = 0; data && code < letters_end; code++) {
+            UInt32 dead = 0;
+            UniCharCount length = 0;
+            UniChar units[4];
+            UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(data), code, kUCKeyActionDown, 0, LMGetKbdType(), kUCKeyTranslateNoDeadKeysMask, &dead, 4, &length, units);
+            NSString *letter = [NSString stringWithCharacters:units length:length];
+            if (length && !codes[letter]) codes[letter] = @(code);
+        }
+        CFRelease(source);
+        found = codes;
+    };
+    if (NSThread.isMainThread) {
+        read();
+        return found;
+    }
+    dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        read();
+        dispatch_semaphore_signal(gate);
+    });
+    return dispatch_semaphore_wait(gate, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2)) ? @{} : found;
+}
+
+static void deliver_key(CGEventRef event, Aim aim) {
+    if (aim.is_real) CGEventPost(kCGHIDEventTap, event); else CGEventPostToPid(aim.owner, event);
+}
+
+void bc_strike(NSNumber *window, NSArray<NSDictionary *> *strokes, BOOL is_real) {
+    Aim aim = aim_at(window, is_real);
+    NSDictionary<NSString *, NSNumber *> *codes = layout();
+    for (NSDictionary *stroke in strokes) {
+        // Letters are on other keys on other keyboards, and shortcuts go by the letter.
+        NSString *letter = [stroke[@"types"] lowercaseString];
+        BOOL is_letter = letter.length == 1 && [letter characterAtIndex:0] > ' ' && [letter characterAtIndex:0] < 127;
+        NSNumber *key = (is_letter ? codes[letter] : nil) ?: (NSNumber *)stroke[@"code"];
+        CGKeyCode code = key.unsignedShortValue;
+        CGEventFlags flags = flags_of(stroke[@"mods"]);
+        // The arrows, as a keyboard sends them.
+        if (code >= kVK_LeftArrow && code <= kVK_UpArrow) flags |= kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn;
+        for (int is_down = 1; is_down >= 0; is_down--) {
+            CGEventRef event = CGEventCreateKeyboardEvent(aim.is_real ? NULL : own_source(), code, is_down);
+            if (!event) continue;
+            CGEventSetFlags(event, flags);
+            deliver_key(event, aim);
+            CFRelease(event);
+            usleep(12000);
+        }
+        usleep(20000);
+    }
+}
+
+/// An event takes this many units of text at most.
+enum { MOST_UNITS = 20 };
+
+static void send_piece(NSString *piece, CGKeyCode code, Aim aim) {
+    UniChar units[MOST_UNITS];
+    [piece getCharacters:units range:NSMakeRange(0, piece.length)];
+    for (int is_down = 1; is_down >= 0; is_down--) {
+        CGEventRef event = CGEventCreateKeyboardEvent(aim.is_real ? NULL : own_source(), code, is_down);
+        if (!event) continue;
+        CGEventSetFlags(event, 0);
+        if (is_down) CGEventKeyboardSetUnicodeString(event, piece.length, units);
+        deliver_key(event, aim);
+        CFRelease(event);
+        usleep(1500);
+    }
+}
+
+/// Whether what has the keys takes words. An app that listens for keys itself, as a calculator or a game does, hears
+/// only the first letter of several that come at once.
+static BOOL takes_words(Aim aim) {
+    pid_t owner = aim.owner ?: NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    id keyed = bc_element(bc_app(owner), (__bridge NSString *)kAXFocusedUIElementAttribute);
+    return keyed && bc_value(keyed, (__bridge NSString *)kAXSelectedTextRangeAttribute);
+}
+
+/// Types words, whatever keys they are on.
+void bc_enter(NSNumber *window, NSString *words, BOOL is_real) {
+    Aim aim = aim_at(window, is_real);
+    NSDictionary<NSString *, NSNumber *> *codes = takes_words(aim) ? nil : layout();
+    [[words componentsSeparatedByString:@"\n"] enumerateObjectsUsingBlock:^(NSString *line, NSUInteger n, BOOL *stop) {
+        if (n) bc_strike(window, @[@{@"code": @(kVK_Return), @"types": @"\r", @"mods": @[]}], is_real);
+        NSMutableString *piece = [NSMutableString string];
+        [line enumerateSubstringsInRange:NSMakeRange(0, line.length) options:NSStringEnumerationByComposedCharacterSequences usingBlock:^(NSString *letter, NSRange range, NSRange around, BOOL *end) {
+            // A letter is never cut in two.
+            if (letter.length > MOST_UNITS) return;
+            if (codes) return send_piece(letter, codes[letter.lowercaseString].unsignedShortValue, aim);
+            if (piece.length + letter.length > MOST_UNITS) {
+                send_piece(piece, 0, aim);
+                piece.string = @"";
+            }
+            [piece appendString:letter];
+        }];
+        if (piece.length) send_piece(piece, 0, aim);
+    }];
+}

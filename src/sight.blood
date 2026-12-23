@@ -1,0 +1,121 @@
+/// What a window looks like in words: a line for each thing in it, inside the line of what holds it.
+namespace computer
+
+/// How much of a window is shown at once, in bytes.
+priv const ROOM: u64 = 32_000
+/// How much of what a window says is read at once, in characters.
+priv const READING: u64 = 48_000
+priv const MOST_FOUND: u64 = 60
+/// More new lines than this, or than two fifths of a window, and it is shown whole instead.
+priv const MOST_CHANGES: u64 = 12
+priv const MOST_GONE: u64 = 12
+/// How a line says that what is typed goes there.
+priv const FOCUSED: str = " [focused]"
+
+priv struct Line { depth: u32, text: str }
+
+priv struct Sight { lines: Vec<Line> }
+
+priv fn written(before: str, line: Line) -> str { "$before${std.text.repeat("  ", line.depth.to_u64())}- ${line.text}\n" }
+
+/// What the thing on a line goes by, such as `[ref=e12]`.
+priv fn ref_on(line: str) -> str {
+    let start = std.text.find(line, "[ref=") ?? return ""
+    let end = std.text.find_from(line, "]", start) ?? return ""
+    line[start..end + 1]
+}
+
+priv fn whole_of(lines: [Line]) -> str {
+    let out = ""
+    let depths = [line.depth for line in lines]
+    let sizes = [line.text.len() + line.depth.to_u64() * 2 + 3 for line in lines]
+    let folds = fold(depths, sizes, ROOM)
+    for n in 0..lines.len {
+        match folds[n] {
+            .Shown => out.push(written("", lines[n])),
+            .Left(count) => out.push("${std.text.repeat("  ", lines[n].depth.to_u64())}… $count more here\n"),
+            .Hidden => {}
+        }
+    }
+    if out.is_empty() { "There is nothing here.\n" } else { out }
+}
+
+/// Which lines the line at `n` is inside, the outermost first.
+priv fn holders_of(lines: [Line], n: u64) -> Vec<u64> {
+    let holders: Vec<u64> = []
+    let depth = lines[n].depth
+    let at = n
+    while at > 0 {
+        at -= 1
+        if lines[at].depth < depth { depth = lines[at].depth; holders.push(at) }
+    }
+    let count = holders.len()
+    [holders[count - 1 - n] for n in 0..count]
+}
+
+/// The lines with every word of any of `queries`, and what is around them.
+priv fn found_in(lines: [Line], queries: [str]) -> str {
+    // The number of a ref is not what anybody looks for.
+    let texts = [line.text.replace(ref_on(line.text), "") for line in lines]
+    let is_hit: Vec<bool> = [false for _ in 0..lines.len]
+    for query in queries { for n in lines_with(query, texts) { is_hit[n] = true } }
+    let hits = [n for n in 0..lines.len if is_hit[n]]
+    if hits.is_empty() { return "Nothing here has ${std.text.join(["“$query”" for query in queries], " or ")}.\n" }
+    let is_shown: Vec<bool> = [false for _ in 0..lines.len]
+    for hit in hits[0..std.num.min(hits.len(), MOST_FOUND)] {
+        for n in (if hit == 0 { 0 } else { hit - 1 })..std.num.min(hit + 3, lines.len) { is_shown[n] = true }
+        for holder in holders_of(lines, hit) { is_shown[holder] = true }
+    }
+    let out = "${hits.len()} found.\n"
+    let was_shown = true
+    for n in 0..lines.len {
+        if is_shown[n] { out.push(written("", lines[n])) } else if was_shown { out.push("…\n") }
+        was_shown = is_shown[n]
+    }
+    if hits.len() > MOST_FOUND { out.push("${hits.len() - MOST_FOUND} more were found. Use more exact words.\n") }
+    out
+}
+
+priv fn unfocused(line: Line) -> str { written("", line).replace(FOCUSED, "") }
+
+/// What is new since `before`, or `.None` when so much is that the window is better shown whole.
+priv fn since(before: [Line], lines: [Line]) -> Option<str> {
+    let old_texts = [unfocused(line) for line in before]
+    let new_texts = [unfocused(line) for line in lines]
+    let was = kept(old_texts, new_texts)
+    let has_stayed: Vec<bool> = [false for _ in 0..before.len]
+    for old in was { if old is .Some(n) { has_stayed[n] = true } }
+    // Where the keyboard went is worth telling, and where it was is not.
+    let is_new = [match was[n] { .None => true, .Some(old) => lines[n].text.contains(FOCUSED) && !before[old].text.contains(FOCUSED) } for n in 0..lines.len]
+    let still_there: Set<str> = Set.new()
+    for line in lines { let _ = still_there.insert(ref_on(line.text).clone()) }
+    let gone = [before[n].text.clone() for n in 0..before.len if !has_stayed[n] && (ref_on(before[n].text).is_empty() || !still_there.contains(ref_on(before[n].text)))]
+    let count: u64 = 0
+    for one in is_new { if one { count += 1 } }
+    if count + gone.len() == 0 { return .Some("Nothing changed.\n") }
+    if count > std.num.max(MOST_CHANGES, lines.len * 2 / 5) { return .None }
+    let out = "What changed:\n"
+    let is_told: Vec<bool> = [false for _ in 0..lines.len]
+    for n in 0..lines.len {
+        if !is_new[n] { continue }
+        for holder in holders_of(lines, n) {
+            if !is_told[holder] { out.push(written("  ", lines[holder])) }
+            is_told[holder] = true
+        }
+        is_told[n] = true
+        out.push(written("+ ", lines[n]))
+    }
+    for line in gone[0..std.num.min(gone.len(), MOST_GONE)] { out.push("gone: $line\n") }
+    if gone.len() > MOST_GONE { out.push("gone: ${gone.len() - MOST_GONE} more lines\n") }
+    .Some(out)
+}
+
+/// As many words as are read at once, from `offset` characters on.
+priv fn part_of(words: str, offset: u64) -> str {
+    let count = char_count(words)
+    if count == 0 { return "There are no words to read. A picture shows what it looks like." }
+    let start = after_chars(words, offset)
+    let end = std.num.min(offset + READING, count)
+    let shown: str = words[start..after_chars(words, end)].clone()
+    if end < count { "$shown\n\n[${count - end} more characters. Go on with offset $end.]" } else { shown }
+}

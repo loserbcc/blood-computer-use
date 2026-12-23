@@ -1,0 +1,22 @@
+name: Release
+on:
+  push: { tags: ["v*"] }
+permissions: { contents: read }
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions: { contents: write }
+    env: { GH_TOKEN: "${{ github.token }}" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh .github/install-blood.sh
+      - run: blood pkg fetch && blood check && blood test
+      - run: sh build.sh
+      - run: |
+          out=computer-use-macos-arm64
+          mkdir "$out" && cp dist/* README.md LICENSE SECURITY.md "$out/"
+          tar -czf "$out.tar.gz" "$out"
+          shasum -a 256 "$out.tar.gz" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" "$out.tar.gz" SHA256SUMS.txt --title "$GITHUB_REF_NAME" --generate-notes

@@ -1,0 +1,277 @@
+/// What macOS is asked for. Every request is one JSON object and gets one back, so a fake `Mac` is all a test needs.
+namespace computer
+
+/// The program in Objective-C under `mac/` that does what is asked.
+pub extern service MacSys {
+    /// Answers a request, and says how long the answer is.
+    fn ask(request: [u8]) -> u64 = "computer_mac_ask"
+    /// Copies the answer to what this thread asked last.
+    fn take(mut answer: [u8]) = "computer_mac_take"
+    fn is_stopped() -> bool = "computer_mac_is_stopped"
+}
+
+/// Lets a program without windows wait for what it reads while the menu bar item keeps working.
+pub extern service MacInput {
+    /// Whether there is something to read from a file descriptor, or nothing will come any more.
+    fn has(file: i32) -> bool = "computer_mac_has_input"
+    /// Waits until there is. For the main thread.
+    fn await(file: i32) = "computer_mac_await_input"
+}
+
+/// The Mac that is used. `Mac.Live` is this one.
+pub service Mac {
+    /// Answers a JSON request with `{"value": …}` or `{"problem": "…"}`.
+    fn ask(request: str) -> str
+    /// Whether the person pressed Stop in the menu bar.
+    fn is_stopped() -> bool
+}
+
+/// This Mac. Call it from the main thread, or from another thread of a program that runs an AppKit event loop.
+pub layer Mac.Live: Mac needs { MacSys } {
+    fn ask(request: str) -> str {
+        let length = MacSys.ask(request)
+        provide { std.mem.Arena } {
+            let answer: [u8] = std.slice.new<u8>(length, 0u8)
+            MacSys.take(mut answer)
+            std.text.from_utf8_lossy(answer)
+        }
+    }
+    fn is_stopped() -> bool { MacSys.is_stopped() }
+}
+
+/// Why something was not done, as a sentence for whoever asked for it.
+pub struct Refusal { pub message: str }
+
+priv fn refused(move message: str) -> Refusal { Refusal { message } }
+
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WindowState { Front, Shown, Minimized, Hidden, Away }
+
+/// A window of an app. `place` is its left, top, width and height in points, on the screen, counted from the top left of the first display.
+@derive(std.Json)
+pub struct WindowInfo { pub id: u32, pub app: str, pub title: str, pub place: Vec<f64>, pub state: WindowState }
+
+@derive(std.Json)
+pub struct App { pub name: str, pub path: str, pub running: bool }
+
+/// Whether macOS lets the program act in other apps and take pictures of them, and which app it lets: often the
+/// terminal or the agent that started it.
+@derive(std.Json)
+pub struct Allowed { pub act: bool, pub see: bool, pub host: str }
+
+/// What can be done to a control without the pointer or keys.
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Ability { Press, Menu, Type, Set, Select, Step, Scroll, Confirm, Cancel, Open }
+
+/// A thing in a window, as accessibility tells of it. `depth` says what it is inside: the nearest one before it that
+/// is less deep. `place` is in the window, counted from its top left.
+@derive(std.Json)
+pub struct Control {
+    pub id: u64
+    pub depth: u32
+    /// Its role without `AX`, such as `Button`.
+    pub role: str
+    @std.Json(default: true) pub kind: Option<str>
+    @std.Json(default: true) pub name: Option<str>
+    @std.Json(default: true) pub value: Option<str>
+    @std.Json(default: true) pub hint: Option<str>
+    @std.Json(default: true) pub address: Option<str>
+    @std.Json(default: true) pub place: Option<Vec<f64>>
+    @std.Json(default: true) pub can: Vec<Ability>
+    @std.Json(default: true) pub disabled: bool
+    @std.Json(default: true) pub focused: bool
+    @std.Json(default: true) pub selected: bool
+    @std.Json(default: true) pub open: Option<bool>
+    @std.Json(default: true) pub secret: bool
+    /// There is more of its value than was read.
+    @std.Json(default: true) pub cut: bool
+    /// It is scrolled out of view.
+    @std.Json(default: true) pub hidden: bool
+    /// How many more things in it are scrolled out of view and were not read.
+    @std.Json(default: true) pub left: u32
+    /// The keys that take a menu item.
+    @std.Json(default: true) pub keys: Option<str>
+}
+
+/// What is in a window. `part` says that there was more than could be read.
+@derive(std.Json)
+pub struct View {
+    pub app: str
+    pub title: str
+    pub place: Vec<f64>
+    @std.Json(default: true) pub default_button: Option<str>
+    pub controls: Vec<Control>
+    pub part: bool
+}
+
+/// A picture as JPEG, in base64.
+@derive(std.Json)
+pub struct Picture { pub jpeg: str, pub width: u32, pub height: u32 }
+
+/// The JPEG itself.
+pub fn Picture.bytes(p: Picture) -> Vec<u8> fails { Refusal } {
+    try { std.enc.base64_decode_vec(p.jpeg, .Standard)? } catch { std.Malformed { .. } => fail refused("The picture came out broken.") }
+}
+
+/// What is written on a picture, and around what.
+@derive(std.Json)
+pub struct Mark { pub label: str, pub place: Vec<f64> }
+
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Deed { Press, Menu, Open, Increment, Decrement, Select, Expand, Collapse, Reveal }
+
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Where { Replace, Append, Prepend }
+
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum End { Top, Bottom }
+
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Arrangement { Move, Resize, Minimize, Restore, Zoom, FullScreen, Close }
+
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Mod { Command, Shift, Option, Control }
+
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MoveKind { Hover, Down, Drag, Up, RightDown, RightUp }
+
+/// One thing the pointer does. The place is in the window it is sent to, or on the screen when it is sent to none.
+@derive(std.Json)
+pub struct Move { pub kind: MoveKind, pub x: f64, pub y: f64, pub clicks: u32, pub mods: Vec<Mod> }
+
+/// One press of a key: its number on a Mac keyboard, what it types, and what is held with it.
+@derive(std.Eq, std.Json)
+pub struct Stroke { pub code: u32, pub types: str, pub mods: Vec<Mod> }
+
+/// How far a scroll went, and how many screens there are on either side of what is in view.
+@derive(std.Json)
+pub struct Slid { pub moved: bool, pub above: f64, pub below: f64 }
+
+/// How a script is doing. `status` is there once it has ended.
+@derive(std.Json)
+pub struct Script { @std.Json(default: true) pub status: Option<i64>, pub said: str, pub wrong: str }
+
+/// What a person can let a program do: `Act` in other apps, which is Accessibility, and `See` them, which is Screen Recording.
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Permission { Act, See }
+
+/// Everything macOS can be asked for. A window that is `.None` means the whole screen, and `real` the person's own
+/// pointer and keys instead of ones only the app sees.
+@derive(std.Json)
+@std.Json(tag: "do", rename_all: "snake_case")
+pub enum Ask {
+    Allowed,
+    /// Has macOS ask the person to let the program `act` or `see`.
+    Allow { what: Permission },
+    Windows,
+    Apps,
+    Open { path: str, files: Vec<str> },
+    Raise { window: u32 },
+    Arrange { window: u32, how: Arrangement, at: Option<Vec<f64>>, size: Option<Vec<f64>> },
+    /// Waits until an app has come to rest.
+    Settle { window: u32 },
+    View { window: u32, within: Option<u64>, whole: bool },
+    Menus { window: u32, named: Option<str> },
+    /// The menu that a control has open.
+    Unfolded { thing: u64 },
+    Words { thing: u64 },
+    Perform { thing: u64, deed: Deed },
+    Write { thing: u64, text: str, place: Where },
+    Slide { window: u32, thing: Option<u64>, across: f64, down: f64, end: Option<End> },
+    Focus { window: u32, thing: Option<u64> },
+    Point { window: Option<u32>, moves: Vec<Move>, real: bool },
+    Scroll { window: Option<u32>, x: f64, y: f64, across: f64, down: f64, real: bool },
+    Strike { window: Option<u32>, strokes: Vec<Stroke>, real: bool },
+    Enter { window: Option<u32>, text: str, real: bool },
+    Look { window: Option<u32>, area: Option<Vec<f64>>, marks: Vec<Mark> },
+    /// Shows in the menu bar which app is being used and by whom, or takes that away.
+    Work { app: Option<str>, by: str },
+    /// Does what the person's Stop does.
+    Stop,
+    /// Goes on after a stop.
+    Resume,
+    /// Asks the person. The answer is `yes`, `no` or `nothing`.
+    Confirm { title: str, text: str, yes: str },
+    /// Waits some seconds, and says what time it is, in seconds since the Mac started.
+    Pause { seconds: f64 },
+    /// Starts a script, and gives the number it goes by.
+    Run { code: str, language: Language },
+    Ran { script: u64 },
+    Halt { script: u64 },
+}
+
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Language { Applescript, Javascript }
+
+@derive(std.Json)
+priv struct Answer<T> {
+    @std.Json(default: true) value: Option<T>
+    @std.Json(default: true) problem: Option<str>
+}
+
+/// Asks macOS for something. `.None` when it has nothing to say to it.
+pub fn asked<T: std.Json>(ask: Ask) -> Option<T> needs { Mac } fails { Refusal } {
+    let said = Mac.ask(std.json.encode(ask))
+    let answer = try { std.json.decode<Answer<T>>(said)? } catch {
+        std.json.Bad { .. } => fail refused("macOS answered with something else than was asked for."),
+    }
+    let Answer { value, problem } = move answer
+    if problem is .Some(message) { fail refused(message.clone()) }
+    move value
+}
+
+/// Asks macOS for something that has an answer.
+pub fn answered<T: std.Json>(ask: Ask) -> T needs { Mac } fails { Refusal } {
+    let .Some(value) = asked<T>(ask)? else { fail refused("macOS gave no answer.") }
+    move value
+}
+
+/// Asks macOS to do something.
+pub fn told(ask: Ask) needs { Mac } fails { Refusal } { let _ = asked<std.json.Value>(ask)? }
+
+/// The windows that are open, the ones in front first.
+pub fn all_windows() -> Vec<WindowInfo> needs { Mac } fails { Refusal } { answered<Vec<WindowInfo>>(.Windows)? }
+
+/// The apps on this Mac, by name.
+pub fn all_apps() -> Vec<App> needs { Mac } fails { Refusal } {
+    let apps = answered<Vec<App>>(.Apps)?
+    apps.sort_by { (a: App, b: App) -> Ordering => std.text.cmp(std.text.lower(a.name), std.text.lower(b.name)) }
+    apps
+}
+
+/// What macOS lets the program do.
+pub fn allowed() -> Allowed needs { Mac } fails { Refusal } { answered<Allowed>(.Allowed)? }
+
+/// Asks macOS to let the program do something: it goes on the list in System Settings, which opens there.
+pub fn ask_to_be_allowed(what: Permission) needs { Mac } fails { Refusal } { told(.Allow { what })? }
+
+/// Stops all work, just as when the person presses Stop, until `go_on` or the person lets it go on.
+pub fn stop() needs { Mac } fails { Refusal } { told(.Stop)? }
+
+/// Goes on after the person pressed Stop, for a program that heard from them that it may.
+pub fn go_on() needs { Mac } fails { Refusal } { told(.Resume)? }
+
+/// What time it is, in seconds since the Mac started.
+priv fn now() -> f64 needs { Mac } fails { Refusal } { answered<f64>(.Pause { seconds: 0.0 })? }
+
+/// Waits, and stops when the person says so.
+priv fn pause(seconds: f64) needs { Mac } fails { Refusal } {
+    heed_stop()?
+    told(.Pause { seconds })?
+    heed_stop()?
+}
+
+/// Refuses to go on once the person pressed Stop in the menu bar.
+priv fn heed_stop() needs { Mac } fails { Refusal } {
+    if Mac.is_stopped() { fail refused("The person stopped this. Do nothing more in their apps until they say so.") }
+}

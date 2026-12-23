@@ -1,0 +1,64 @@
+/// What an agent gives with a call. Models write numbers as text, one thing instead of a list, and nulls for what they
+/// leave out, and all of that is understood.
+namespace computer
+
+priv fn given_in(given: std.json.Value, name: str) -> Option<view std.json.Value> {
+    let .Some(value) = given.get_view(name) else { return .None }
+    if value.is_null() { .None } else { .Some(value) }
+}
+
+priv fn has(given: std.json.Value, name: str) -> bool { given_in(given, name) is .Some(_) }
+
+/// The text under the first of `names` that has some.
+priv fn text_in(given: std.json.Value, names: [str]) -> Option<str> {
+    for name in names { if given_in(given, name) is .Some(value) && value.as_str() is .Some(text) { return .Some(text) } }
+    .None
+}
+
+priv fn number_of(value: std.json.Value) -> Option<f64> {
+    if value.as_str() is .Some(text) { return try std.num.parse_f64(text.trim()) }
+    value.as_f64()
+}
+
+priv fn number_in(given: std.json.Value, name: str) -> Option<f64> {
+    if given_in(given, name) is .Some(value) { number_of(value) } else { .None }
+}
+
+/// A whole number from `least` to `most`, or `usual` when none was given.
+priv fn count_in(given: std.json.Value, name: str, least: u64, most: u64, usual: u64) -> u64 {
+    let .Some(number) = number_in(given, name) else { return usual }
+    std.num.clamp(number, least.to_f64(), most.to_f64()).to_u64()
+}
+
+priv fn is_set(given: std.json.Value, name: str) -> bool {
+    let .Some(value) = given_in(given, name) else { return false }
+    value.as_bool() ?? (value.as_str() ?? "") == "true"
+}
+
+/// A list of just `count` numbers.
+priv fn numbers_in(given: std.json.Value, name: str, count: u64) -> Option<Vec<f64>> {
+    let .Some(list) = given_in(given, name) else { return .None }
+    if !list.is_array() || list.len() != count { return .None }
+    let numbers: Vec<f64> = []
+    for n in 0..count { if list.at_view(n) is .Some(value) && number_of(value) is .Some(number) { numbers.push(number) } }
+    if numbers.len() == count { .Some(numbers) } else { .None }
+}
+
+/// A list of texts, or one that was given without the list around it.
+priv fn texts_in(given: std.json.Value, name: str) -> Vec<str> {
+    let .Some(list) = given_in(given, name) else { return [] }
+    if list.as_str() is .Some(text) { return [text] }
+    let texts: Vec<str> = []
+    for n in 0..list.len() { if list.at_view(n) is .Some(value) && value.as_str() is .Some(text) { texts.push(text) } }
+    texts
+}
+
+/// The steps to do, also when one was given without the list around it, or the list as text.
+priv fn steps_in(given: std.json.Value) -> Vec<std.json.Value> fails { Refusal } {
+    let list = if given_in(given, "steps") is .Some(steps) { steps.to_owned() } else { given.clone() }
+    if list.as_str() is .Some(text) { list = std.json.Value.parse(text) ?? fail refused("The steps are not a list of objects.") }
+    if list.is_object() { if has(list, "do") { return [list] } else { fail refused("Give the steps to do.") } }
+    let steps = [step.to_owned() for n in 0..list.len() if list.at_view(n) is .Some(step)]
+    if steps.is_empty() { fail refused("Give the steps to do.") }
+    steps
+}

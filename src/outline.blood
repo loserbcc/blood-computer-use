@@ -1,0 +1,25 @@
+/// What is in a window as an outline. Apps wrap what is in them in groups inside groups that say nothing, and say the
+/// words on a button twice, once on it and once inside.
+namespace computer
+
+/// What a thing in a window is worth: nothing by itself, only its words, or a line of its own.
+@derive(Copy, std.Eq)
+priv enum Worth { Nothing, Words, Line }
+
+priv struct Item { depth: u32, worth: Worth, name: str }
+
+/// How deep in the outline each thing is, when they are given in the order they are in. `.None` is left out.
+priv fn outline(items: [Item]) -> Vec<Option<u32>> {
+    // What each open level holds: how deep it is, which shown thing it is or is in, and how deep what is in it is shown.
+    let levels: Vec<(u32, Option<u64>, u32)> = []
+    let out: Vec<Option<u32>> = []
+    for n in 0..items.len {
+        while levels.len() > 0 && levels[levels.len() - 1].0 >= items[n].depth { levels.truncate(levels.len() - 1) }
+        let (_, holder, depth): (u32, Option<u64>, u32) = if levels.is_empty() { (0, .None, 0) } else { levels[levels.len() - 1] }
+        let said_already = items[n].worth == .Words && holder is .Some(around) && items[around].name.contains(items[n].name)
+        let is_shown = items[n].worth != .Nothing && !said_already
+        out.push(if is_shown { .Some(depth) } else { .None })
+        levels.push(if is_shown { (items[n].depth, .Some(n), depth + 1) } else { (items[n].depth, holder, depth) })
+    }
+    out
+}

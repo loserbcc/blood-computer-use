@@ -1,0 +1,80 @@
+/// The lines a client sends, which may call off what is being worked on.
+namespace computer.cli
+
+pub service Input {
+    /// The next line, once there is one. `.None` at the end.
+    fn next() -> Option<str> fails { std.sys.IoError }
+    /// Says which request is being worked on.
+    fn start(id: jsonrpc.Id)
+    /// Whether the client called that request off, or went away.
+    fn is_called_off() -> bool
+}
+
+/// Standard input, read on the main thread while the menu bar item keeps working.
+pub layer Input.Stdin: Input needs { computer.MacInput, std.sys.Stdio } {
+    let state: std.sync.Shared<std.sync.Mutex<Inbox>> = std.sync.Shared.new_mutex(Inbox.new())
+    fn next() -> Option<str> fails { std.sys.IoError } {
+        while state.with_mutex({ mut inbox => inbox.lines.is_empty() && !inbox.is_over }) {
+            computer.MacInput.await(0)
+            let chunk = std.bytes.Bytes.new()
+            let _ = std.sys.Stdio.read_in(mut chunk)?
+            state.with_mutex { mut inbox => inbox.take(chunk.view_of()) }
+        }
+        state.with_mutex { mut inbox => inbox.next() }
+    }
+    fn start(id: jsonrpc.Id) { state.with_mutex { mut inbox => { inbox.current = .Some(id.clone()) } } }
+    fn is_called_off() -> bool {
+        let is_over = state.with_mutex { mut inbox => inbox.is_over }
+        if !is_over && computer.MacInput.has(0) {
+            let chunk = std.bytes.Bytes.new()
+            // What cannot be read any more has ended.
+            let _ = try std.sys.Stdio.read_in(mut chunk)
+            state.with_mutex { mut inbox => inbox.take(chunk.view_of()) }
+        }
+        state.with_mutex { mut inbox => inbox.is_called_off() }
+    }
+}
+
+pub struct Inbox {
+    /// What came of a line that has not ended.
+    rest: Vec<u8>
+    lines: Vec<str>
+    is_over: bool
+    current: Option<jsonrpc.Id>
+}
+
+pub fn Inbox.new() -> Inbox { Inbox { rest: [], lines: [], is_over: false, current: .None } }
+
+/// Takes in what was read. Nothing means that it has ended.
+pub fn Inbox.take(mut i: Inbox, chunk: [u8]) {
+    if chunk.len == 0 {
+        i.is_over = true
+        if !i.rest.is_empty() { i.end_line() }
+        return
+    }
+    for byte in chunk { if byte == 10 { i.end_line() } else { i.rest.push(byte) } }
+}
+
+pub fn Inbox.end_line(mut i: Inbox) {
+    i.lines.push(std.text.from_utf8_lossy(i.rest.view_of()))
+    i.rest.clear()
+}
+
+pub fn Inbox.next(mut i: Inbox) -> Option<str> { try i.lines.remove(0) }
+
+pub fn Inbox.is_called_off(i: Inbox) -> bool {
+    let .Some(current) = i.current else { return false }
+    if i.is_over { return true }
+    for line in i.lines { if line.contains("notifications/cancelled") && called_off(line) == .Some(current.clone()) { return true } }
+    false
+}
+
+/// The request that a message calls off.
+priv fn called_off(line: str) -> Option<jsonrpc.Id> {
+    let .Ok(message) = try jsonrpc.parse_message(line) else { return .None }
+    let .Notification { notification } = message else { return .None }
+    if notification.method != "notifications/cancelled" { return .None }
+    let given = std.json.Value.parse(notification.params.clone() ?? "{}") ?? std.json.Value.Null
+    let .Some(id) = given.get_view("requestId") else { return .None }
+    try std.json.decode<jsonrpc.Id>(id.encode())
+}
