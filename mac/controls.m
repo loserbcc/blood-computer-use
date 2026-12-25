@@ -12,6 +12,12 @@ static const NSUInteger LONGEST = 4000;
 static const NSUInteger MANY_ROWS = 60;
 /// An app that makes its tree only once asked gets this many looks to do so.
 static const int LOOKS = 5;
+/// A page may still be loading, and gets this many looks to come.
+static const int PAGE_LOOKS = 10;
+/// How long Chromium takes to make the whole trees of its pages, in microseconds. It waits two seconds before it begins.
+static const useconds_t WAKING = 2400000;
+/// How many things of a window are looked through for a menu that is open somewhere in it.
+static const NSUInteger MOST_HOLDERS = 400;
 static NSString *const EDITABLE = @"AXContentEditable";
 static NSString *const SECRET = @"AXSecureTextField";
 static NSString *const DATE = @"AXDateTimeArea";
@@ -35,6 +41,12 @@ static NSMutableDictionary<NSNumber *, BCKnown *> *known;
 static NSMutableDictionary<NSNumber *, id> *windows;
 /// The apps that were asked to make their trees.
 static NSMutableSet<NSNumber *> *asked;
+/// The windows of web apps that were waited for once, and had no page.
+static NSMutableSet<NSNumber *> *pageless;
+/// Whether an app shows pages with Chromium, by the number of its process.
+static NSMutableDictionary<NSNumber *, NSNumber *> *chromium;
+/// The ones of those that were woken.
+static NSMutableSet<NSNumber *> *woken;
 static NSInteger last_ref;
 static NSObject *guard;
 
@@ -62,6 +74,9 @@ __attribute__((constructor)) static void make(void) {
     known = [NSMutableDictionary dictionary];
     windows = [NSMutableDictionary dictionary];
     asked = [NSMutableSet set];
+    pageless = [NSMutableSet set];
+    chromium = [NSMutableDictionary dictionary];
+    woken = [NSMutableSet set];
     guard = [NSObject new];
 }
 
@@ -375,12 +390,12 @@ static void name_rows(NSArray<NSMutableDictionary *> *controls) {
     }
 }
 
-/// Everything in something, as `controls`. `part` says that there was more than could be read, and `empty_page` that
-/// there is a web page with nothing in it.
+/// Everything in something, as `controls`. `part` says that there was more than could be read, `page` that there is a web
+/// page, and `empty_page` that there is one with nothing in it.
 static NSDictionary *walked(id root, Walk walk, id keyed) {
     NSMutableArray<NSMutableDictionary *> *controls = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];
-    BOOL is_part = NO, has_empty_page = NO;
+    BOOL is_part = NO, has_page = NO, has_empty_page = NO;
     BCStep *first = [BCStep new];
     first.element = root;
     first.clip = CGRectInfinite;
@@ -412,7 +427,10 @@ static NSDictionary *walked(id root, Walk walk, id keyed) {
         NSMutableDictionary *control = control_of(step.element, role, values, children, walk, keyed);
         control[@"depth"] = @(step.depth);
         if (is_hidden) control[@"hidden"] = @YES;
-        if ([role isEqual:@"AXWebArea"] && !children.count) has_empty_page = YES;
+        if ([role isEqual:@"AXWebArea"]) {
+            has_page = YES;
+            if (!children.count) has_empty_page = YES;
+        }
         NSArray *shown = walk.is_whole ? children : showing(step.element, role, children);
         if (shown.count < children.count) control[@"left"] = @(children.count - shown.count);
         [controls addObject:control];
@@ -426,7 +444,40 @@ static NSDictionary *walked(id root, Walk walk, id keyed) {
         }
     }
     name_rows(controls);
-    return @{@"controls": controls, @"part": @(is_part), @"empty_page": @(has_empty_page)};
+    return @{@"controls": controls, @"part": @(is_part), @"page": @(has_page), @"empty_page": @(has_empty_page)};
+}
+
+/// Whether an app shows pages with Chromium, as Chrome, Brave and Electron apps do. Each has a helper that draws them.
+static BOOL is_chromium(pid_t owner) {
+    @synchronized(guard) {
+        NSNumber *known_already = chromium[@(owner)];
+        if (known_already) return known_already.boolValue;
+    }
+    NSString *const renderer = @"Helper (Renderer).app";
+    NSString *frameworks = [[NSRunningApplication runningApplicationWithProcessIdentifier:owner].bundleURL.path stringByAppendingPathComponent:@"Contents/Frameworks"];
+    BOOL is_one = NO;
+    for (NSString *name in frameworks ? [NSFileManager.defaultManager contentsOfDirectoryAtPath:frameworks error:NULL] : @[]) {
+        if ([name hasSuffix:renderer]) is_one = YES;
+        if (is_one || ![name hasSuffix:@".framework"]) continue;
+        NSString *helpers = [[frameworks stringByAppendingPathComponent:name] stringByAppendingPathComponent:@"Versions/Current/Helpers"];
+        for (NSString *helper in [NSFileManager.defaultManager contentsOfDirectoryAtPath:helpers error:NULL]) if ([helper hasSuffix:renderer]) is_one = YES;
+    }
+    @synchronized(guard) { chromium[@(owner)] = @(is_one); }
+    return is_one;
+}
+
+/// Has Chromium make the whole trees of its pages. Until then it has none, or only half of one once anything has read from
+/// it, in which nothing can be pressed and words are taken without being written.
+static void wake(pid_t owner, id app) {
+    NSString *const whole = @"AXEnhancedUserInterface";
+    if (!is_chromium(owner) || [bc_value(app, whole) isEqual:@YES]) return;
+    @synchronized(guard) {
+        if ([woken containsObject:@(owner)]) return;
+        [woken addObject:@(owner)];
+    }
+    // It answers that it cannot do this, and does it.
+    bc_set(app, whole, @YES);
+    usleep(WAKING);
 }
 
 /// Whether an app has said next to nothing of a window.
@@ -467,10 +518,17 @@ NSDictionary *bc_view(uint32_t number, NSNumber *within, BOOL is_whole) {
     bc_keep_front(owner);
     id app = bc_app(owner), root = within ? found(within).element : window;
     id keyed = bc_element(app, AX(kAXFocusedUIElementAttribute));
+    wake(owner, app);
     NSDictionary *walk = walked(root, (Walk){number, bc_frame(window), is_whole, NO}, keyed);
+    BOOL is_web = !within && is_chromium(owner);
+    @synchronized(guard) { is_web = is_web && ![pageless containsObject:@(number)]; }
+    for (int n = 0; is_web && n < PAGE_LOOKS && ![walk[@"page"] boolValue]; n++) {
+        usleep(200000);
+        walk = walked(root, (Walk){number, bc_frame(window), is_whole, NO}, keyed);
+    }
     // Apps made of web pages say what is in them only to those who ask, and take a moment.
     for (NSString *name in within ? @[] : @[@"AXManualAccessibility", @"AXEnhancedUserInterface"]) {
-        if (!is_wanting(walk)) break;
+        if (!is_wanting(walk) && (!is_web || [walk[@"page"] boolValue])) break;
         @synchronized(guard) {
             if ([asked containsObject:@(owner)] && [name isEqual:@"AXManualAccessibility"]) continue;
             [asked addObject:@(owner)];
@@ -481,6 +539,8 @@ NSDictionary *bc_view(uint32_t number, NSNumber *within, BOOL is_whole) {
             walk = walked(root, (Walk){number, bc_frame(window), is_whole, NO}, keyed);
         }
     }
+    // A window without a page, such as one for downloads, is not waited for again.
+    if (is_web && ![walk[@"page"] boolValue]) @synchronized(guard) { [pageless addObject:@(number)]; }
     NSArray *controls = walk[@"controls"];
     if (!within) controls = [controls arrayByAddingObjectsFromArray:hanging_on(number, app, (Walk){number, bc_frame(window), is_whole, NO}, keyed)];
     NSMutableDictionary *view = [@{
@@ -524,15 +584,33 @@ NSArray *bc_menus(uint32_t window, NSString *named) {
     return menus;
 }
 
+/// The menu that is open somewhere in a window. That of a list in a web page is several groups down from the window, beside
+/// the page and not in it, so pages are not looked through.
+static id menu_in(id window) {
+    NSMutableArray *ahead = [NSMutableArray arrayWithObject:window];
+    for (NSUInteger n = 0; n < ahead.count && n < MOST_HOLDERS; n++) {
+        for (id child in bc_elements(ahead[n], AX(kAXChildrenAttribute))) {
+            NSString *role = role_of(child);
+            if ([role isEqual:@"AXMenu"] && !CGRectIsEmpty(bc_frame(child))) return child;
+            if (role && ![skipped containsObject:role] && ![role isEqual:@"AXWebArea"] && ![role isEqual:@"AXMenu"]) [ahead addObject:child];
+        }
+    }
+    return nil;
+}
+
 /// The items of the menu that is open, such as that of a pop-up button. It belongs to its button, or to the app while it
-/// is open.
+/// is open, or to its window when it is that of a web page.
 NSArray *bc_unfolded(NSNumber *ref) {
     BCKnown *one = found(ref);
-    NSSet *kinds = set_of(@"AXMenu AXList AXScrollArea");
+    // Chromium has a menu in the button of a list whether it is open or not, and the one that opens is another.
+    BOOL is_web = is_chromium(bc_owner(one.element));
+    NSSet *kinds = is_web ? [NSSet set] : set_of(@"AXMenu AXList AXScrollArea");
     for (int n = 0; n < 40; n++) {
         id menu = nil;
         for (id child in bc_elements(one.element, AX(kAXChildrenAttribute))) if (!menu && [kinds containsObject:role_of(child) ?: @""]) menu = child;
         if (!menu) for (id child in bc_elements(bc_app(bc_owner(one.element)), AX(kAXChildrenAttribute))) if (!menu && [role_of(child) isEqual:@"AXMenu"]) menu = child;
+        // This asks for much more, so it is not done each time.
+        if (!menu && n % 8 == 4) menu = menu_in(bc_window(one.window));
         if (menu) return walked(menu, (Walk){one.window, CGRectZero, YES, YES}, nil)[@"controls"];
         usleep(25000);
     }
