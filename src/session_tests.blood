@@ -1,7 +1,7 @@
 /// The tools against a Mac that is only pretended, which writes down what it is asked.
 namespace computer
 
-priv struct Pretended { asked: Vec<str>, time: f64, is_stopped: bool, is_ticked: bool, has_menu: bool }
+priv struct Pretended { asked: Vec<str>, time: f64, is_stopped: bool, is_ticked: bool, has_menu: bool, is_unfolded: bool }
 
 /// What a test sees and changes of the pretended Mac.
 priv service Record {
@@ -9,9 +9,10 @@ priv service Record {
     fn press_stop()
 }
 
-/// A Mac with one window: a letter with a field, a button that sends, a checkbox and a pop-up.
+/// A Mac with one window: a letter with a field, a button that sends, a checkbox and a pop-up, and an arrow and a pop-up
+/// that take only clicks, as those of web pages do.
 priv layer Letter: Mac, Record {
-    let state: std.sync.Shared<std.sync.Mutex<Pretended>> = std.sync.Shared.new_mutex(Pretended { asked: [], time: 0.0, is_stopped: false, is_ticked: false, has_menu: false })
+    let state: std.sync.Shared<std.sync.Mutex<Pretended>> = std.sync.Shared.new_mutex(Pretended { asked: [], time: 0.0, is_stopped: false, is_ticked: false, has_menu: false, is_unfolded: false })
     fn ask(request: str) -> str { state.with_mutex { mut mac => answer(mut mac, request) } }
     fn is_stopped() -> bool { state.with_mutex { mut mac => mac.is_stopped } }
     fn asked() -> Vec<str> { state.with_mutex { mut mac => mac.asked.clone() } }
@@ -29,7 +30,7 @@ priv fn answer(mut mac: Pretended, request: str) -> str {
         "allowed" => "{\"act\":true,\"see\":true,\"host\":\"Test\"}",
         "windows" => "[{\"id\":7,\"app\":\"Mail\",\"title\":\"Letter\",\"place\":[10,20,400,300],\"state\":\"front\"},{\"id\":8,\"app\":\"Notes\",\"title\":\"Mail to write\",\"place\":[0,0,100,100],\"state\":\"hidden\"}]",
         "apps" => "[{\"name\":\"Mail\",\"path\":\"/Mail.app\",\"running\":true}]",
-        "view" => "{\"app\":\"Mail\",\"title\":\"Letter\",\"place\":[10,20,400,300],\"part\":false,\"controls\":[{\"id\":1,\"depth\":0,\"role\":\"Window\",\"name\":\"Letter\"},{\"id\":2,\"depth\":1,\"role\":\"TextField\",\"name\":\"To\",\"can\":[\"type\"],\"place\":[10,10,100,20]},{\"id\":3,\"depth\":1,\"role\":\"Button\",\"name\":\"Send\",\"can\":[\"press\"],\"place\":[10,40,60,20]},{\"id\":4,\"depth\":1,\"role\":\"CheckBox\",\"name\":\"Copy\",\"value\":\"$ticked\",\"can\":[\"press\"],\"place\":[10,70,60,20]},{\"id\":5,\"depth\":1,\"role\":\"PopUpButton\",\"name\":\"From\",\"can\":[\"press\"],\"place\":[10,100,60,20]},{\"id\":6,\"depth\":1,\"role\":\"Button\",\"name\":\"Attach\",\"disabled\":true,\"place\":[10,130,60,20]}$menu]}",
+        "view" => "{\"app\":\"Mail\",\"title\":\"Letter\",\"place\":[10,20,400,300],\"part\":false,\"controls\":[{\"id\":1,\"depth\":0,\"role\":\"Window\",\"name\":\"Letter\"},{\"id\":2,\"depth\":1,\"role\":\"TextField\",\"name\":\"To\",\"can\":[\"type\"],\"place\":[10,10,100,20]},{\"id\":3,\"depth\":1,\"role\":\"Button\",\"name\":\"Send\",\"can\":[\"press\"],\"place\":[10,40,60,20]},{\"id\":4,\"depth\":1,\"role\":\"CheckBox\",\"name\":\"Copy\",\"value\":\"$ticked\",\"can\":[\"press\"],\"place\":[10,70,60,20]},{\"id\":5,\"depth\":1,\"role\":\"PopUpButton\",\"name\":\"From\",\"can\":[\"press\"],\"place\":[10,100,60,20]},{\"id\":6,\"depth\":1,\"role\":\"Button\",\"name\":\"Attach\",\"disabled\":true,\"place\":[10,130,60,20]},{\"id\":9,\"depth\":1,\"role\":\"DisclosureTriangle\",\"name\":\"Details\",\"open\":${mac.is_unfolded},\"place\":[10,160,60,20]},{\"id\":10,\"depth\":1,\"role\":\"PopUpButton\",\"name\":\"Color\",\"place\":[10,190,60,20]}$menu]}",
         "unfolded" => "[{\"id\":20,\"depth\":0,\"role\":\"Menu\"},{\"id\":21,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Home\",\"can\":[\"press\"]},{\"id\":22,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Work\",\"can\":[\"press\"]}]",
         "menus" => "[{\"id\":30,\"depth\":0,\"role\":\"MenuBarItem\",\"name\":\"File\"},{\"id\":31,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Export…\",\"can\":[\"press\"]},{\"id\":32,\"depth\":2,\"role\":\"MenuItem\",\"name\":\"PNG\",\"can\":[\"press\"]},{\"id\":33,\"depth\":1,\"role\":\"MenuItem\",\"name\":\"Close\",\"disabled\":true}]",
         "words" => "\"ann@example.com\"",
@@ -37,12 +38,17 @@ priv fn answer(mut mac: Pretended, request: str) -> str {
         "run" => "1",
         "ran" => "{\"status\":0,\"said\":\"done\",\"wrong\":\"\"}",
         "look" => "{\"jpeg\":\"AAAA\",\"width\":400,\"height\":300}",
-        "point" => { mac.has_menu = request.contains("right_down"); "null" }
+        "point" => {
+            mac.has_menu = request.contains("right_down")
+            if number_in(ask, "thing") == .Some(9.0) { mac.is_unfolded = !mac.is_unfolded }
+            "null"
+        }
         "confirm" => { mac.has_menu = false; "\"yes\"" }
         "pause" => { mac.time += 0.5; "${mac.time}" }
         "perform" => {
-            if number_in(ask, "thing") == .Some(4.0) { mac.is_ticked = !mac.is_ticked }
-            "true"
+            let thing = number_in(ask, "thing") ?? 0.0
+            if thing == 4.0 { mac.is_ticked = !mac.is_ticked }
+            if thing == 9.0 || thing == 10.0 { "false" } else { "true" }
         }
         _ => "null",
     }
@@ -123,6 +129,27 @@ test "a choice is made in a pop-up, and one that is not there closes it again" {
         assert did("strike") == 0
         assert s.call("act", given(r#"{"do": "choose", "name": "From", "choice": "Moon"}"#)).text.contains("has no “Moon”. It has \"Home\" [ref=e21], \"Work\" [ref=e22].")
         assert did("strike") == 1
+    }
+}
+
+test "a pop-up that does not say it can be pressed is clicked" {
+    provide { Letter, Says(.No) } {
+        let s = Session.new("Test", .Ask)
+        assert s.call("act", given(r#"{"window": "w7", "steps": {"do": "choose", "name": "Color", "choice": "work"}}"#)).text.contains("1. chose “work” in “Color”")
+        assert did("point") == 1
+    }
+}
+
+test "an arrow that only takes clicks is clicked once, and not when it is open already" {
+    provide { Letter, Says(.No) } {
+        let s = Session.new("Test", .Ask)
+        assert s.call("act", given(r#"{"window": "w7", "steps": {"do": "expand", "name": "Details"}}"#)).text.contains("1. expanded “Details”")
+        assert did("point") == 1
+        assert s.call("act", given(r#"{"do": "expand", "name": "Details"}"#)).text.contains("1. expanded “Details”")
+        assert did("point") == 1
+        assert s.call("act", given(r#"{"do": "collapse", "name": "Details"}"#)).text.contains("1. collapsed “Details”")
+        assert did("point") == 2
+        assert s.call("act", given(r#"{"do": "expand", "name": "Color"}"#)).text.contains("“Color” cannot do that.")
     }
 }
 

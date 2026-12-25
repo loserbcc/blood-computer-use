@@ -141,8 +141,8 @@ priv fn act(mut s: Session, window: Window, given: std.json.Value) -> str needs 
         "press" | "key" => strike(s, window, given, front)?,
         "scroll" => scroll(s, window, given, front)?,
         "drag" => drag(s, window, given, front)?,
-        "expand" => adjust(s, window, given, .Expand, "expanded")?,
-        "collapse" => adjust(s, window, given, .Collapse, "collapsed")?,
+        "expand" => unfold(s, window, given, true)?,
+        "collapse" => unfold(s, window, given, false)?,
         "increment" => adjust(s, window, given, .Increment, "incremented")?,
         "decrement" => adjust(s, window, given, .Decrement, "decremented")?,
         "wait" => wait(window, given)?,
@@ -327,15 +327,20 @@ priv fn choose(s: Session, window: Window, given: std.json.Value) -> str needs {
     allow(s, false, "")?
     match control.role {
         "ComboBox" => told(.Write { thing: control.id, text: wanted.clone(), place: .Replace })?,
-        "PopUpButton" | "MenuButton" => choose_in_menu(s, window, control, wanted)?,
+        "PopUpButton" | "MenuButton" => choose_in_menu(s, window, target, control, wanted)?,
         _ => choose_in_list(s, window, control, wanted)?,
     }
     settle(window)?
     "chose “$wanted” in $name"
 }
 
-priv fn choose_in_menu(s: Session, window: Window, control: Control, wanted: str) needs { Mac, Person } fails { Refusal } {
-    if !perform(control, .Press)? { fail refused("${called(control)} did not open.") }
+/// Opens the menu of a control. Some pages do not say that theirs can be pressed, and are clicked.
+priv fn open_choices(window: Window, target: Target, control: Control) needs { Mac } fails { Refusal } {
+    if !perform(control, .Press)? { point(window, target, (.Down, .Up), 1, [], false)? }
+}
+
+priv fn choose_in_menu(s: Session, window: Window, target: Target, control: Control, wanted: str) needs { Mac, Person } fails { Refusal } {
+    open_choices(window, target, control)?
     // A menu left open would stay over everything.
     errdefer { let _ = try strike_all(window, [Stroke { code: 53, types: std.text.from_scalar(0x1B), mods: [] }], false) }
     let menu = unfolded(control)?
@@ -345,7 +350,7 @@ priv fn choose_in_menu(s: Session, window: Window, control: Control, wanted: str
     if item.disabled { fail refused("“$wanted” is dimmed.") }
     allow(s, is_final(item), "Choose ${called(item)} in ${window.app}")?
     // Answering a question closes the menu.
-    if s.mode == .Ask && is_final(item) && unfolded(control)?.is_empty() && !perform(control, .Press)? { fail refused("${called(control)} did not open again.") }
+    if s.mode == .Ask && is_final(item) && unfolded(control)?.is_empty() { open_choices(window, target, control)? }
     if !perform(item, .Press)? { fail refused("“$wanted” could not be chosen.") }
 }
 
@@ -484,6 +489,26 @@ priv fn adjust(s: Session, window: Window, given: std.json.Value, deed: Deed, do
     for _ in 0..count_in(given, "times", 1, 200, 1) { if !perform(control, deed)? { fail refused("${called(control)} cannot do that.") } }
     settle(window)?
     "$done ${called(control)}"
+}
+
+/// Opens or closes what unfolds in place. The arrow of a web page says whether it is open and not how to turn it, so it is
+/// clicked, once and only when it is not so already.
+priv fn unfold(s: Session, window: Window, given: std.json.Value, wants_open: bool) -> str needs { Mac, Person } fails { Refusal } {
+    allow(s, false, "")?
+    let target = target(window, given)?
+    let .Thing { control, .. } = target else { fail refused("Name it by its ref, or a role and name.") }
+    let deed: Deed = if wants_open { .Expand } else { .Collapse }
+    if !perform(control, deed)? {
+        if control.role != "DisclosureTriangle" || control.open is .None { fail refused("${called(control)} cannot do that.") }
+        if control.open != .Some(wants_open) {
+            point(window, target, (.Down, .Up), 1, [], false)?
+            settle(window)?
+            let view = read(window, true)?
+            if at_ref(view.controls, control.id) is .Some(n) && view.controls[n].open != .Some(wants_open) { fail refused("${called(control)} was clicked and did not ${if wants_open { "open" } else { "close" }}.") }
+        }
+    }
+    settle(window)?
+    "${if wants_open { "expanded" } else { "collapsed" }} ${called(control)}"
 }
 
 priv fn wait(window: Window, given: std.json.Value) -> str needs { Mac } fails { Refusal } {
